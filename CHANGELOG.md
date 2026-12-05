@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.34.4 - 2026-12-05
+- Raise the minimum `litellm` version from `>=1.96.2,<2.0.0` to `>=1.100.4,<2.0.0`.
+- Raise the minimum `opentelemetry-api` version from `>=1.45.1,<2.0.0` to `>=1.45.2,<2.0.0`.
+- Raise the declared requirement `langgraph>=1.0.0,<2.0.0` to `langgraph>=1.2.14,<2.0.0` to match a
+  CVE fix this repo already enforces.
+- Raise the declared requirement `litellm>=1.96.2,<2.0.0` to `litellm>=1.100.4,<2.0.0` to match a
+  CVE fix this repo already enforces.
+- Raise the declared requirement `opentelemetry-api>=1.45.1,<2.0.0` to
+  `opentelemetry-api>=1.45.2,<2.0.0` to match a CVE fix this repo already enforces.
+- Raise the declared requirement `pypdf>=6.21.2` to `pypdf>=6.21.4` to match a CVE fix this repo
+  already enforces.
+- Raise the declared requirement `pypdf>=6.21.2,<7.0.0` to `pypdf>=6.21.4,<7.0.0` to match a CVE fix
+  this repo already enforces.
+- Raise the `litellm` override from `>=1.96.2,<2.0.0` to `>=1.100.4,<2.0.0` to meet a CVE fix.
+- Raise the `opentelemetry-api` override from `>=1.45.1,<2.0.0` to `>=1.45.2,<2.0.0` to meet a CVE
+  fix.
+
 ## 0.34.3 - 2026-11-26
 - `dragent`: `mcp_client_with_xaa_support` exchanges the newest caller token its MCP session has
   seen. Each call hands the session its request's token, and the session keeps it unless it
