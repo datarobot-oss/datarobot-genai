@@ -56,6 +56,17 @@ MEMORY_SPACE_ID_ENV = "AGENT_MEMORY_SPACE_ID"
 DEFAULT_BASE_PATH = "memory"
 # Server-side cap on ``limit`` for list requests.
 MAX_PAGE_SIZE = 100
+# Server-side cap on writes in one request; larger batches are split.
+MAX_WRITES_PER_REQUEST = 1000
+# Server-side length bounds, in characters.
+MAX_THREAD_ID_LENGTH = 512
+MAX_CHECKPOINT_ID_LENGTH = 256
+MAX_CHECKPOINT_NS_LENGTH = 1024
+MAX_TASK_ID_LENGTH = 256
+MAX_TASK_PATH_LENGTH = 1024
+MAX_CHANNEL_LENGTH = 512
+# Path word the service reserves for the newest checkpoint.
+RESERVED_CHECKPOINT_ID = "latest"
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 _RETRY_EXCEPTIONS: tuple[type[Exception], ...] = (
     httpx.TimeoutException,
@@ -86,6 +97,10 @@ class MemoryServiceCheckpointError(RuntimeError):
         self.detail = detail
 
 
+class MemoryServiceCheckpointTooLargeError(MemoryServiceCheckpointError):
+    """The service rejected a checkpoint, write or metadata over its size limit (HTTP 413)."""
+
+
 @dataclass(frozen=True)
 class _Request:
     method: str
@@ -95,11 +110,36 @@ class _Request:
     not_found_ok: bool = False
 
 
-def _segment(value: str, name: str) -> str:
+def _check_length(value: str, name: str, max_length: int) -> str:
+    if len(value) > max_length:
+        msg = f"{name} is {len(value)} characters; the Memory Service allows at most {max_length}."
+        raise ValueError(msg)
+    return value
+
+
+def _segment(value: str, name: str, max_length: int | None = None) -> str:
     if not value:
         msg = f"{name} must be a non-empty string."
         raise ValueError(msg)
+    if max_length is not None:
+        _check_length(value, name, max_length)
+        # The service cannot route a path segment holding "/", even percent-encoded.
+        if "/" in value:
+            msg = f"{name} {value!r} contains '/', which the Memory Service cannot address."
+            raise ValueError(msg)
     return quote(value, safe="")
+
+
+def _checkpoint_segment(checkpoint_id: str) -> str:
+    if checkpoint_id == RESERVED_CHECKPOINT_ID:
+        msg = f"checkpoint_id {checkpoint_id!r} is reserved by the Memory Service."
+        raise ValueError(msg)
+    return _segment(checkpoint_id, "checkpoint_id", MAX_CHECKPOINT_ID_LENGTH)
+
+
+def _namespace(config: RunnableConfig, default: str | None = "") -> str | None:
+    ns = config["configurable"].get("checkpoint_ns", default)
+    return None if ns is None else _check_length(ns, "checkpoint_ns", MAX_CHECKPOINT_NS_LENGTH)
 
 
 def _encode_typed(typed: tuple[str, bytes]) -> dict[str, str]:
@@ -144,9 +184,7 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
         return None
 
 
-def _matches_filter(metadata: CheckpointMetadata, query: dict[str, Any] | None) -> bool:
-    if not query:
-        return True
+def _matches_filter(metadata: CheckpointMetadata, query: dict[str, Any]) -> bool:
     return all(metadata.get(k) == v for k, v in query.items())
 
 
@@ -178,11 +216,18 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
       The service keeps the first value for a non-negative index and overwrites on a negative
       one, the same rule as LangGraph's in-memory saver.
     - ``list`` needs a ``thread_id`` because the API lists one thread at a time.
+    - ``list(filter=...)`` uses JSON containment on the server, like LangGraph's Postgres saver:
+      a nested object or list in the filter matches when the stored value contains it.
+    - Batches of more than 1000 writes are sent in several requests, in order.
+    - IDs are checked before sending: ``thread_id`` and ``checkpoint_id`` cannot contain ``/``,
+      ``checkpoint_id`` cannot be ``latest``, and the service's length bounds apply.
 
     **Errors**
 
     Timeouts, connection errors, HTTP 429 and HTTP 5xx are retried with exponential backoff
-    (every request is idempotent). Any other error raises :class:`MemoryServiceCheckpointError`.
+    (every request is idempotent). Any other error raises :class:`MemoryServiceCheckpointError`;
+    HTTP 413 (over the service's ``CHECKPOINT_MAX_BYTES``) raises
+    :class:`MemoryServiceCheckpointTooLargeError`.
     A missing checkpoint on ``get_tuple`` returns ``None``.
     """
 
@@ -281,14 +326,15 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
     # Request building, shared by the sync and async paths.
 
     def _thread_path(self, thread_id: str) -> str:
-        return f"{self._space_path}/checkpoints/{_segment(thread_id, 'thread_id')}/"
+        segment = _segment(thread_id, "thread_id", MAX_THREAD_ID_LENGTH)
+        return f"{self._space_path}/checkpoints/{segment}/"
 
     def _checkpoint_path(self, thread_id: str, checkpoint_id: str) -> str:
-        return f"{self._thread_path(thread_id)}{_segment(checkpoint_id, 'checkpoint_id')}/"
+        return f"{self._thread_path(thread_id)}{_checkpoint_segment(checkpoint_id)}/"
 
     def _get_request(self, config: RunnableConfig) -> _Request:
         thread_id: str = config["configurable"]["thread_id"]
-        checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
+        checkpoint_ns = _namespace(config) or ""
         checkpoint_id = get_checkpoint_id(config)
         if checkpoint_id:
             path = self._checkpoint_path(thread_id, checkpoint_id)
@@ -303,7 +349,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         metadata: CheckpointMetadata,
     ) -> tuple[_Request, RunnableConfig]:
         thread_id: str = config["configurable"]["thread_id"]
-        checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
+        checkpoint_ns = _namespace(config) or ""
         full_metadata = get_checkpoint_metadata(config, metadata)
         body = {
             "checkpointNs": checkpoint_ns,
@@ -328,12 +374,16 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         writes: Sequence[tuple[str, Any]],
         task_id: str,
         task_path: str,
-    ) -> _Request | None:
+    ) -> list[_Request]:
         thread_id: str = config["configurable"]["thread_id"]
-        checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
+        checkpoint_ns = _namespace(config) or ""
         checkpoint_id: str = config["configurable"]["checkpoint_id"]
+        _check_length(task_id, "task_id", MAX_TASK_ID_LENGTH)
+        _check_length(task_path, "task_path", MAX_TASK_PATH_LENGTH)
+        path = f"{self._checkpoint_path(thread_id, checkpoint_id)}writes/"
         by_idx: dict[int, dict[str, Any]] = {}
         for position, (channel, value) in enumerate(writes):
+            _check_length(channel, "channel", MAX_CHANNEL_LENGTH)
             idx = WRITES_IDX_MAP.get(channel, position)
             # Same rule the service applies across requests: first wins unless idx is negative.
             if idx >= 0 and idx in by_idx:
@@ -343,17 +393,21 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
                 "channel": channel,
                 "value": _encode_typed(self.serde.dumps_typed(value)),
             }
-        if not by_idx:
-            return None
-        body = {
-            "checkpointNs": checkpoint_ns,
-            "taskId": task_id,
-            "taskPath": task_path,
-            "writes": list(by_idx.values()),
-        }
-        return _Request(
-            "POST", f"{self._checkpoint_path(thread_id, checkpoint_id)}writes/", body=body
-        )
+        # Deduped over the whole batch first, so no chunk repeats an idx.
+        deduped = list(by_idx.values())
+        return [
+            _Request(
+                "POST",
+                path,
+                body={
+                    "checkpointNs": checkpoint_ns,
+                    "taskId": task_id,
+                    "taskPath": task_path,
+                    "writes": deduped[start : start + MAX_WRITES_PER_REQUEST],
+                },
+            )
+            for start in range(0, len(deduped), MAX_WRITES_PER_REQUEST)
+        ]
 
     def _list_request(
         self,
@@ -418,6 +472,14 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
 
     def _error(self, request: _Request, response: httpx.Response) -> MemoryServiceCheckpointError:
         detail = _error_detail(response)
+        if response.status_code == 413:
+            msg = (
+                f"Memory Service checkpoint request {request.method} {request.path} was rejected "
+                "because a checkpoint, write value or metadata exceeds the service's "
+                "CHECKPOINT_MAX_BYTES limit (10 MiB by default). Keep large data out of graph "
+                f"state. Server detail: {detail}"
+            )
+            return MemoryServiceCheckpointTooLargeError(msg, status_code=413, detail=detail)
         msg = (
             f"Memory Service checkpoint request {request.method} {request.path} failed with "
             f"HTTP {response.status_code}: {detail}"
@@ -569,8 +631,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        request = self._put_writes_request(config, writes, task_id, task_path)
-        if request is not None:
+        for request in self._put_writes_request(config, writes, task_id, task_path):
             self._send(request)
 
     async def aput_writes(
@@ -580,8 +641,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        request = self._put_writes_request(config, writes, task_id, task_path)
-        if request is not None:
+        for request in self._put_writes_request(config, writes, task_id, task_path):
             await self._asend(request)
 
     def delete_thread(self, thread_id: str) -> None:
@@ -669,7 +729,7 @@ class _ListPlan:
     checkpoint_id: str | None
     before_id: str | None
     remaining: int | None
-    filter: dict[str, Any] | None
+    client_filter: dict[str, Any]
     server_filter: dict[str, Any]
 
     @classmethod
@@ -686,15 +746,17 @@ class _ListPlan:
                 "Service lists checkpoints one thread at a time."
             )
             raise ValueError(msg)
+        query = filter or {}
+        # JSON values go to the server (containment); others cannot be sent, so the client compares.
+        server_filter = {k: v for k, v in query.items() if _is_json_value(v)}
         return cls(
             thread_id=config["configurable"]["thread_id"],
-            checkpoint_ns=config["configurable"].get("checkpoint_ns"),
+            checkpoint_ns=_namespace(config, None),
             checkpoint_id=get_checkpoint_id(config),
             before_id=get_checkpoint_id(before) if before else None,
             remaining=limit,
-            filter=filter,
-            # Values that are not JSON cannot match metadataJson, so only the client checks them.
-            server_filter={k: v for k, v in (filter or {}).items() if _is_json_value(v)},
+            client_filter={k: v for k, v in query.items() if k not in server_filter},
+            server_filter=server_filter,
         )
 
     @property
@@ -702,7 +764,7 @@ class _ListPlan:
         return self.remaining is not None and self.remaining <= 0
 
     def page_size(self) -> int:
-        if self.remaining is None or self.checkpoint_id or self.filter:
+        if self.remaining is None or self.checkpoint_id or self.client_filter:
             return MAX_PAGE_SIZE
         return min(self.remaining, MAX_PAGE_SIZE)
 
@@ -712,7 +774,7 @@ class _ListPlan:
             return False
         if self.before_id and cid >= self.before_id:
             return False
-        if not _matches_filter(tup.metadata, self.filter):
+        if not _matches_filter(tup.metadata, self.client_filter):
             return False
         if self.remaining is not None:
             self.remaining -= 1

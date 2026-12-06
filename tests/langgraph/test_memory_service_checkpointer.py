@@ -29,6 +29,9 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
 import datarobot_genai.langgraph.memory_service_checkpointer as msc
 from datarobot_genai.langgraph.memory_service_checkpointer import MemoryServiceCheckpointError
+from datarobot_genai.langgraph.memory_service_checkpointer import (
+    MemoryServiceCheckpointTooLargeError,
+)
 from datarobot_genai.langgraph.memory_service_checkpointer import MemoryServiceSaver
 from tests.langgraph.fake_memory_service import BASE_URL
 from tests.langgraph.fake_memory_service import SPACE_ID
@@ -121,16 +124,16 @@ def test_put_sends_contract_body_with_base64_typed_payloads(fake: FakeMemoryServ
 
 
 def test_path_segments_are_url_encoded(fake: FakeMemoryService) -> None:
-    # GIVEN a thread id containing path separators and spaces
+    # GIVEN a thread id containing spaces, a colon and a question mark
     saver = _saver(fake)
 
     # WHEN a checkpoint is stored and read back
-    out = _put(saver, _cfg("user/42 chat"))
+    out = _put(saver, _cfg("user:42 chat?"))
     tup = saver.get_tuple(out)
 
     # THEN the id stays one path segment and round-trips
-    assert b"/checkpoints/user%2F42%20chat/" in fake.requests[0].url.raw_path
-    assert tup is not None and tup.config["configurable"]["thread_id"] == "user/42 chat"
+    assert b"/checkpoints/user%3A42%20chat%3F/" in fake.requests[0].url.raw_path
+    assert tup is not None and tup.config["configurable"]["thread_id"] == "user:42 chat?"
 
 
 def test_get_latest_uses_latest_route_and_namespace_param(fake: FakeMemoryService) -> None:
@@ -273,7 +276,7 @@ def test_delete_thread_calls_thread_route(fake: FakeMemoryService) -> None:
     assert fake.requests[-1].url.path == f"/api/v2/memory/{SPACE_ID}/checkpoints/t1/"
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 409, 413, 422])
+@pytest.mark.parametrize("status", [400, 401, 403, 409, 422])
 def test_client_errors_raise_without_retry(
     fake: FakeMemoryService, sleeps: list[float], status: int
 ) -> None:
@@ -505,3 +508,221 @@ def test_saver_owned_clients_are_created_lazily_and_closed(monkeypatch: pytest.M
     # THEN every call reached the fake and closing leaves no client behind
     assert len(fake.requests) == 3
     assert saver._client is None and saver._async_client is None
+
+
+def test_put_writes_splits_large_batches_in_order(fake: FakeMemoryService) -> None:
+    # GIVEN a stored checkpoint and a batch larger than one request may carry
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+    n = msc.MAX_WRITES_PER_REQUEST * 2 + 5
+    writes = [(f"c{i}", i) for i in range(n)] + [("__interrupt__", "a"), ("__interrupt__", "b")]
+
+    # WHEN the batch is written
+    saver.put_writes(out, writes, "task")
+
+    # THEN it goes in capped, ordered chunks with each idx sent exactly once
+    posts = [_body(r) for r in fake.requests if r.method == "POST"]
+    sizes = [len(b["writes"]) for b in posts]
+    sent = [w["idx"] for b in posts for w in b["writes"]]
+    assert sizes == [msc.MAX_WRITES_PER_REQUEST, msc.MAX_WRITES_PER_REQUEST, 6]
+    assert sent == [*range(n), WRITES_IDX_MAP["__interrupt__"]]
+    tup = saver.get_tuple(out)
+    assert tup is not None and tup.pending_writes is not None
+    assert len(tup.pending_writes) == n + 1
+    assert ("task", "__interrupt__", "b") in tup.pending_writes
+
+
+async def test_aput_writes_splits_large_batches(fake: FakeMemoryService) -> None:
+    # GIVEN a stored checkpoint
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+
+    # WHEN one more write than a request may carry is written asynchronously
+    await saver.aput_writes(out, [("c", i) for i in range(msc.MAX_WRITES_PER_REQUEST + 1)], "t")
+
+    # THEN two requests are sent and every write is stored
+    assert [len(_body(r)["writes"]) for r in fake.requests if r.method == "POST"] == [
+        msc.MAX_WRITES_PER_REQUEST,
+        1,
+    ]
+    tup = await saver.aget_tuple(out)
+    assert tup is not None and len(tup.pending_writes or []) == msc.MAX_WRITES_PER_REQUEST + 1
+
+
+def test_fake_service_rejects_oversized_or_duplicate_write_requests(
+    fake: FakeMemoryService,
+) -> None:
+    # GIVEN a stored checkpoint and raw requests a correct client never sends
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+    cid = out["configurable"]["checkpoint_id"]
+    url = f"{BASE_URL}/memory/{SPACE_ID}/checkpoints/t1/{cid}/writes/"
+    value = {"type": "json", "data": base64.b64encode(b"1").decode()}
+
+    def _post(writes: list[dict[str, Any]]) -> int:
+        body = {"checkpointNs": "", "taskId": "t", "taskPath": "", "writes": writes}
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        return fake.client().post(url, json=body, headers=headers).status_code
+
+    # WHEN one request repeats an idx or exceeds the per-request cap
+    duplicate = _post([{"idx": 0, "channel": "a", "value": value}] * 2)
+    too_many = _post(
+        [{"idx": i, "channel": "a", "value": value} for i in range(msc.MAX_WRITES_PER_REQUEST + 1)]
+    )
+
+    # THEN the fake rejects both like the service, which the client tests above rely on
+    assert duplicate == 422
+    assert too_many == 422
+
+
+@pytest.mark.parametrize(
+    ("config", "match"),
+    [
+        (_cfg("a/b"), "thread_id 'a/b' contains '/'"),
+        (_cfg("t1", checkpoint_id="c/1"), "checkpoint_id 'c/1' contains '/'"),
+        (_cfg("t1", checkpoint_id="latest"), "'latest' is reserved"),
+        (_cfg("t" * (msc.MAX_THREAD_ID_LENGTH + 1)), "thread_id is 513 characters"),
+        (_cfg("t1", checkpoint_id="c" * 257), "checkpoint_id is 257 characters"),
+        (_cfg("t1", ns="n" * 1025), "checkpoint_ns is 1025 characters"),
+    ],
+    ids=["thread-slash", "checkpoint-slash", "latest", "thread-long", "checkpoint-long", "ns-long"],
+)
+def test_unaddressable_ids_are_rejected_before_sending(
+    fake: FakeMemoryService, config: RunnableConfig, match: str
+) -> None:
+    # GIVEN a saver
+    saver = _saver(fake)
+
+    # WHEN reading, listing or writing with an id the service cannot address
+    with pytest.raises(ValueError, match=match):
+        saver.get_tuple(config)
+    with pytest.raises(ValueError, match=match):
+        saver.put_writes(
+            {**config, "configurable": {"checkpoint_id": "c1", **config["configurable"]}},
+            [("a", 1)],
+            "t",
+        )
+
+    # THEN nothing was sent
+    assert fake.requests == []
+
+
+def test_put_rejects_reserved_and_unaddressable_checkpoint_ids(fake: FakeMemoryService) -> None:
+    # GIVEN checkpoints whose ids the service cannot store
+    saver = _saver(fake)
+    reserved = empty_checkpoint()
+    reserved["id"] = "latest"
+    slashed = empty_checkpoint()
+    slashed["id"] = "a/b"
+
+    # WHEN they are stored, THEN each fails before any request
+    with pytest.raises(ValueError, match="reserved"):
+        saver.put(_cfg("t1"), reserved, {}, {})
+    with pytest.raises(ValueError, match="contains '/'"):
+        saver.put(_cfg("t1"), slashed, {}, {})
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("task_id", "task_path", "channel", "match"),
+    [
+        ("t" * 257, "", "a", "task_id is 257"),
+        ("t", "p" * 1025, "a", "task_path is 1025"),
+        ("t", "", "c" * 513, "channel is 513"),
+    ],
+)
+def test_put_writes_rejects_over_length_fields(
+    fake: FakeMemoryService, task_id: str, task_path: str, channel: str, match: str
+) -> None:
+    # GIVEN a stored checkpoint
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+    fake.requests.clear()
+
+    # WHEN a write field is longer than the service allows, THEN it fails before sending
+    with pytest.raises(ValueError, match=match):
+        saver.put_writes(out, [(channel, 1)], task_id, task_path)
+    assert fake.requests == []
+
+
+def test_ids_at_the_length_bounds_are_accepted(fake: FakeMemoryService) -> None:
+    # GIVEN ids exactly at the service bounds
+    saver = _saver(fake)
+    config = _cfg("t" * msc.MAX_THREAD_ID_LENGTH, ns="n" * msc.MAX_CHECKPOINT_NS_LENGTH)
+    cp = empty_checkpoint()
+    cp["id"] = "c" * msc.MAX_CHECKPOINT_ID_LENGTH
+
+    # WHEN they are stored, written to and read
+    out = saver.put(config, cp, {}, {})
+    saver.put_writes(out, [("c" * msc.MAX_CHANNEL_LENGTH, 1)], "t" * 256, "p" * 1024)
+
+    # THEN the fake, which enforces the same bounds, accepts them
+    tup = saver.get_tuple(out)
+    assert tup is not None and len(tup.pending_writes or []) == 1
+
+
+def test_list_filter_uses_containment(fake: FakeMemoryService) -> None:
+    # GIVEN two checkpoints with nested metadata
+    saver = _saver(fake)
+    first = saver.put(_cfg("t1"), empty_checkpoint(), {"step": 0, "parents": {"": "root"}}, {})
+    second_meta = {"step": 1, "parents": {"": "root", "sub": "c"}, "tags": ["a", "b"]}
+    second = saver.put(first, empty_checkpoint(), second_meta, {})
+    first_id = first["configurable"]["checkpoint_id"]
+    second_id = second["configurable"]["checkpoint_id"]
+
+    def _ids(query: dict[str, Any]) -> list[str]:
+        tuples = saver.list(_cfg("t1"), filter=query)
+        return [t.config["configurable"]["checkpoint_id"] for t in tuples]
+
+    # WHEN filtering on part of a nested object, part of a list, and a boolean against a number
+    shared_parent = _ids({"parents": {"": "root"}})
+    sub_parent = _ids({"parents": {"sub": "c"}})
+    by_tag = _ids({"tags": ["b"]})
+    bool_vs_int = _ids({"step": True})
+
+    # THEN nested values match by containment and JSON types stay distinct
+    assert shared_parent == [second_id, first_id]
+    assert sub_parent == [second_id]
+    assert by_tag == [second_id]
+    assert bool_vs_int == []
+
+
+def test_list_with_server_side_filter_only_requests_limit_rows(fake: FakeMemoryService) -> None:
+    # GIVEN a saver
+    saver = _saver(fake)
+
+    # WHEN listing with a JSON filter and a small limit
+    list(saver.list(_cfg("t1"), filter={"step": 1}, limit=2))
+
+    # THEN the server does the filtering, so one page of the limit is enough
+    assert fake.requests[-1].url.params["limit"] == "2"
+
+
+@pytest.mark.parametrize("target", ["checkpoint", "metadata", "write"])
+def test_payload_over_service_limit_raises_too_large(
+    fake: FakeMemoryService, sleeps: list[float], target: str
+) -> None:
+    # GIVEN a service with a small size limit
+    fake.max_bytes = 2048
+    saver = _saver(fake)
+    big = "x" * 4096
+
+    # WHEN a checkpoint, its metadata or a write exceeds it
+    with pytest.raises(MemoryServiceCheckpointTooLargeError) as info:
+        if target == "write":
+            out = _put(saver, _cfg("t1"))
+            saver.put_writes(out, [("a", big)], "t")
+        else:
+            cp = empty_checkpoint()
+            meta: dict[str, Any] = {"step": 0}
+            if target == "checkpoint":
+                cp["channel_values"]["v"] = big
+            else:
+                meta["note"] = big
+            saver.put(_cfg("t1"), cp, meta, {})
+
+    # THEN the error is the size error, names the limit, and is not retried
+    assert info.value.status_code == 413
+    assert "CHECKPOINT_MAX_BYTES" in str(info.value)
+    assert isinstance(info.value, MemoryServiceCheckpointError)
+    assert sleeps == []

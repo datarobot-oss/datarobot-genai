@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +31,41 @@ TOKEN = "test-token"
 
 Injected = Callable[[httpx.Request], httpx.Response | None]
 
+MAX_WRITES = 1000
+LENGTH_LIMITS = {
+    "threadId": 512,
+    "checkpointId": 256,
+    "checkpointNs": 1024,
+    "taskId": 256,
+    "taskPath": 1024,
+    "channel": 512,
+}
+
+
+def _contains(stored: Any, query: Any) -> bool:
+    """JSONB ``@>`` for the cases the saver produces: objects, arrays and scalars."""
+    if isinstance(query, dict):
+        return isinstance(stored, dict) and all(
+            k in stored and _contains(stored[k], v) for k, v in query.items()
+        )
+    if isinstance(query, list):
+        return isinstance(stored, list) and all(any(_contains(s, q) for s in stored) for q in query)
+    # JSONB keeps booleans and numbers apart, unlike Python's True == 1.
+    if isinstance(stored, bool) or isinstance(query, bool):
+        return type(stored) is type(query) and stored == query
+    return bool(stored == query)
+
+
+def _unprocessable(detail: str) -> httpx.Response:
+    return httpx.Response(422, json={"detail": detail})
+
+
+def _too_long(fields: dict[str, Any]) -> str | None:
+    for name, value in fields.items():
+        if isinstance(value, str) and len(value) > LENGTH_LIMITS[name]:
+            return f"{name} too long"
+    return None
+
 
 @dataclass
 class FakeMemoryService:
@@ -38,6 +74,7 @@ class FakeMemoryService:
     space_id: str = SPACE_ID
     token: str = TOKEN
     max_limit: int = 100
+    max_bytes: int = 10 * 1024 * 1024
     checkpoints: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     writes: dict[tuple[str, str, str, str, int], dict[str, Any]] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
@@ -72,6 +109,10 @@ class FakeMemoryService:
             return httpx.Response(404, json={"detail": "no route"})
         thread_id = parts[2]
         rest = parts[3:]
+        if (detail := _too_long({"threadId": thread_id})) or (
+            rest and (detail := _too_long({"checkpointId": rest[0]}))
+        ):
+            return _unprocessable(detail)
         method = request.method
         params = request.url.params
         if not rest and method == "GET":
@@ -86,8 +127,18 @@ class FakeMemoryService:
             return self._put_writes(thread_id, rest[0], json.loads(request.content))
         return httpx.Response(405, json={"detail": "method not allowed"})
 
+    def _oversized(self, *payloads: dict[str, Any]) -> bool:
+        return any(len(base64.b64decode(p["data"])) > self.max_bytes for p in payloads)
+
     def _put(self, thread_id: str, checkpoint_id: str, body: dict[str, Any]) -> httpx.Response:
         ns = body["checkpointNs"]
+        if checkpoint_id == "latest":
+            return _unprocessable("checkpoint id 'latest' is reserved")
+        if detail := _too_long({"checkpointNs": ns}):
+            return _unprocessable(detail)
+        meta_size = len(json.dumps(body["metadataJson"]).encode())
+        if meta_size > self.max_bytes or self._oversized(body["checkpoint"], body["metadata"]):
+            return httpx.Response(413, json={"detail": "payload exceeds CHECKPOINT_MAX_BYTES"})
         self.checkpoints[(thread_id, ns, checkpoint_id)] = {**body, "checkpointId": checkpoint_id}
         return httpx.Response(
             200, json={"threadId": thread_id, "checkpointNs": ns, "checkpointId": checkpoint_id}
@@ -142,10 +193,7 @@ class FakeMemoryService:
                 if k[0] == thread_id
                 and (ns is None or k[1] == ns)
                 and (before is None or k[2] < before)
-                and all(
-                    self.checkpoints[k]["metadataJson"].get(mk) == mv
-                    for mk, mv in meta_filter.items()
-                )
+                and _contains(self.checkpoints[k]["metadataJson"] or {}, meta_filter)
             ),
             key=lambda k: k[2],
             reverse=True,
@@ -165,9 +213,21 @@ class FakeMemoryService:
         self, thread_id: str, checkpoint_id: str, body: dict[str, Any]
     ) -> httpx.Response:
         ns = body["checkpointNs"]
+        writes = body["writes"]
+        fields = {"checkpointNs": ns, "taskId": body["taskId"], "taskPath": body["taskPath"]}
+        if detail := _too_long(fields) or next(
+            (d for w in writes if (d := _too_long({"channel": w["channel"]}))), None
+        ):
+            return _unprocessable(detail)
+        if len(writes) > MAX_WRITES:
+            return _unprocessable("too many writes")
+        if len({w["idx"] for w in writes}) != len(writes):
+            return _unprocessable("duplicate idx in one request")
+        if self._oversized(*(w["value"] for w in writes)):
+            return httpx.Response(413, json={"detail": "payload exceeds CHECKPOINT_MAX_BYTES"})
         if (thread_id, ns, checkpoint_id) not in self.checkpoints:
             return httpx.Response(404, json={"detail": "checkpoint not found"})
-        for w in body["writes"]:
+        for w in writes:
             key = (thread_id, ns, checkpoint_id, body["taskId"], w["idx"])
             if w["idx"] >= 0 and key in self.writes:
                 continue
