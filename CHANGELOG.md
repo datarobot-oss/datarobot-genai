@@ -12,9 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `AGENT_MEMORY_SPACE_ID`. It needs a Memory Service that serves the checkpoint API.
 - `langgraph`: The saver checks IDs before sending: `thread_id` and `checkpoint_id`
   cannot contain `/`, `checkpoint_id` cannot be `latest`, and the service's length limits apply.
-  It splits batches of more than 1000 writes into several requests, filters `list()` by JSON
-  containment, and raises `MemoryServiceCheckpointTooLargeError` when the service rejects a
-  payload over its size limit.
+  It splits large write batches into requests of at most 1000 writes and
+  `max_writes_request_bytes` (8 MiB by default), follows the service's paging cursor in `list()`,
+  filters `list()` by JSON containment, raises `MemoryServiceCheckpointTooLargeError` when the
+  service rejects a payload or request over its size limits, and raises
+  `MemoryServiceCheckpointNotFoundError` for writes to a checkpoint the service does not have.
 - `langgraph`: The `langgraph` extra now lists `httpx` directly. It was already installed through
   `httpx-retries`.
 

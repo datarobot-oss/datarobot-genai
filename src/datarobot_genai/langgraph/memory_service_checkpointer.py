@@ -58,6 +58,10 @@ DEFAULT_BASE_PATH = "memory"
 MAX_PAGE_SIZE = 100
 # Server-side cap on writes in one request; larger batches are split.
 MAX_WRITES_PER_REQUEST = 1000
+# Client budget for the encoded writes in one request, below the server's request size cap.
+DEFAULT_MAX_WRITES_REQUEST_BYTES = 8 * 1024 * 1024
+# Error name the service returns when writes target a checkpoint that does not exist.
+CHECKPOINT_NOT_FOUND_ERROR = "CheckpointNotFound"
 # Server-side length bounds, in characters.
 MAX_THREAD_ID_LENGTH = 512
 MAX_CHECKPOINT_ID_LENGTH = 256
@@ -100,6 +104,10 @@ class MemoryServiceCheckpointError(RuntimeError):
 
 class MemoryServiceCheckpointTooLargeError(MemoryServiceCheckpointError):
     """The service rejected a checkpoint, write or metadata over its size limit (HTTP 413)."""
+
+
+class MemoryServiceCheckpointNotFoundError(MemoryServiceCheckpointError):
+    """Writes targeted a checkpoint the service does not have (HTTP 404 ``CheckpointNotFound``)."""
 
 
 @dataclass(frozen=True)
@@ -185,6 +193,23 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
         return None
 
 
+def _chunk_writes(writes: list[dict[str, Any]], max_bytes: int) -> list[list[dict[str, Any]]]:
+    chunks: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    current_bytes = 0
+    for write in writes:
+        size = len(json.dumps(write))
+        if current and (len(current) >= MAX_WRITES_PER_REQUEST or current_bytes + size > max_bytes):
+            chunks.append(current)
+            current, current_bytes = [], 0
+        # A single write over the budget still goes alone; the service answers 413 if it must.
+        current.append(write)
+        current_bytes += size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def _matches_filter(metadata: CheckpointMetadata, query: dict[str, Any]) -> bool:
     return all(metadata.get(k) == v for k, v in query.items())
 
@@ -219,7 +244,10 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
     - ``list`` needs a ``thread_id`` because the API lists one thread at a time.
     - ``list(filter=...)`` uses JSON containment on the server, like LangGraph's Postgres saver:
       a nested object or list in the filter matches when the stored value contains it.
-    - Batches of more than 1000 writes are sent in several requests, in order.
+    - Large ``put_writes`` batches are sent in several requests, in order: at most 1000 writes
+      and ``max_writes_request_bytes`` of encoded writes per request.
+    - ``list`` follows the service's opaque ``nextBefore`` cursor until it is null or ``limit``
+      is reached; pages may be shorter than ``limit``.
     - IDs are checked before sending: ``thread_id`` and ``checkpoint_id`` cannot contain ``/``,
       ``checkpoint_id`` cannot be ``latest``, and the service's length bounds apply.
 
@@ -227,8 +255,9 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
 
     Timeouts, connection errors, HTTP 429 and HTTP 5xx are retried with exponential backoff
     (every request is idempotent). Any other error raises :class:`MemoryServiceCheckpointError`;
-    HTTP 413 (over the service's ``CHECKPOINT_MAX_BYTES``) raises
-    :class:`MemoryServiceCheckpointTooLargeError`.
+    HTTP 413 (over the service's ``CHECKPOINT_MAX_BYTES`` or ``CHECKPOINT_MAX_REQUEST_BYTES``)
+    raises :class:`MemoryServiceCheckpointTooLargeError`, and writes to a checkpoint the service
+    does not have raise :class:`MemoryServiceCheckpointNotFoundError`.
     A missing checkpoint on ``get_tuple`` returns ``None``.
     """
 
@@ -243,6 +272,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         timeout: float = 30.0,
         max_retries: int = 3,
         backoff_factor: float = 0.5,
+        max_writes_request_bytes: int = DEFAULT_MAX_WRITES_REQUEST_BYTES,
         client: httpx.Client | None = None,
         async_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -256,6 +286,9 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         :param timeout: per-request timeout in seconds for clients the saver creates.
         :param max_retries: retries after the first attempt for retryable failures.
         :param backoff_factor: first backoff in seconds; doubles each retry, with jitter.
+        :param max_writes_request_bytes: budget for the encoded writes in one ``put_writes``
+            request; larger batches are split. Keep it below the service's
+            ``CHECKPOINT_MAX_REQUEST_BYTES``.
         :param client: optional ``httpx.Client`` for sync calls; the caller owns it.
         :param async_client: optional ``httpx.AsyncClient`` for async calls; the caller owns it.
         :raises ValueError: if ``endpoint``, ``api_token`` or ``memory_space_id`` is empty.
@@ -268,6 +301,8 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
             raise ValueError("memory_space_id must be set (see AGENT_MEMORY_SPACE_ID).")
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0.")
+        if max_writes_request_bytes <= 0:
+            raise ValueError("max_writes_request_bytes must be > 0.")
         super().__init__(serde=serde)
         self.base_url = f"{endpoint.rstrip('/')}/{base_path.strip('/')}"
         self.memory_space_id = memory_space_id
@@ -279,6 +314,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         self._timeout = timeout
         self._max_retries = max_retries
         self._backoff_factor = backoff_factor
+        self._max_writes_request_bytes = max_writes_request_bytes
         self._client = client
         self._owns_client = client is None
         self._async_client = async_client
@@ -395,7 +431,6 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
                 "value": _encode_typed(self.serde.dumps_typed(value)),
             }
         # Deduped over the whole batch first, so no chunk repeats an idx.
-        deduped = list(by_idx.values())
         return [
             _Request(
                 "POST",
@@ -404,10 +439,10 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
                     "checkpointNs": checkpoint_ns,
                     "taskId": task_id,
                     "taskPath": task_path,
-                    "writes": deduped[start : start + MAX_WRITES_PER_REQUEST],
+                    "writes": chunk,
                 },
             )
-            for start in range(0, len(deduped), MAX_WRITES_PER_REQUEST)
+            for chunk in _chunk_writes(list(by_idx.values()), self._max_writes_request_bytes)
         ]
 
     def _list_request(
@@ -473,13 +508,20 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
 
     def _error(self, request: _Request, response: httpx.Response) -> MemoryServiceCheckpointError:
         detail = _error_detail(response)
+        if response.status_code == 404 and CHECKPOINT_NOT_FOUND_ERROR in response.text:
+            msg = (
+                f"Memory Service checkpoint request {request.method} {request.path} failed: the "
+                f"checkpoint does not exist ({CHECKPOINT_NOT_FOUND_ERROR}). Store it with put() "
+                f"before put_writes(). Server detail: {detail}"
+            )
+            return MemoryServiceCheckpointNotFoundError(msg, status_code=404, detail=detail)
         if response.status_code == 413:
             server_detail = detail.strip() or None
             reason = server_detail or _TOO_LARGE_FALLBACK
             msg = (
                 f"Memory Service checkpoint request {request.method} {request.path} was rejected "
-                f"as too large: {reason}. The limit is the service's CHECKPOINT_MAX_BYTES "
-                "setting; keep large data out of graph state."
+                f"as too large: {reason}. The limits are the service's CHECKPOINT_MAX_BYTES and "
+                "CHECKPOINT_MAX_REQUEST_BYTES settings; keep large data out of graph state."
             )
             return MemoryServiceCheckpointTooLargeError(msg, status_code=413, detail=server_detail)
         msg = (
@@ -676,6 +718,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
                     yield tup
                     if plan.exhausted:
                         return
+            # Opaque cursor: passed back verbatim, and short pages do not mean the end.
             cursor = page.get("nextBefore")
             if not cursor:
                 return
@@ -704,6 +747,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
                     yield tup
                     if plan.exhausted:
                         return
+            # Opaque cursor: passed back verbatim, and short pages do not mean the end.
             cursor = page.get("nextBefore")
             if not cursor:
                 return

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -56,6 +57,43 @@ def _contains(stored: Any, query: Any) -> bool:
     return bool(stored == query)
 
 
+PUT_FIELDS = {"checkpointNs", "parentCheckpointId", "checkpoint", "metadata", "metadataJson"}
+WRITES_FIELDS = {"checkpointNs", "taskId", "taskPath", "writes"}
+WRITE_FIELDS = {"idx", "channel", "value"}
+TYPED_FIELDS = {"type", "data"}
+LIST_PARAMS = {"checkpointNs", "before", "limit", "metadata"}
+GET_PARAMS = {"checkpointNs"}
+CURSOR_PREFIX = "cur."
+
+
+def _encode_cursor(checkpoint_id: str, ns: str) -> str:
+    raw = json.dumps([checkpoint_id, ns]).encode()
+    return CURSOR_PREFIX + base64.urlsafe_b64encode(raw).decode()
+
+
+def _decode_cursor(value: str) -> tuple[str, str] | None:
+    if not value.startswith(CURSOR_PREFIX):
+        return None
+    try:
+        checkpoint_id, ns = json.loads(base64.urlsafe_b64decode(value[len(CURSOR_PREFIX) :]))
+    except (ValueError, binascii.Error):
+        return None
+    return checkpoint_id, ns
+
+
+def _strict_base64(payload: dict[str, Any]) -> bool:
+    data = payload["data"]
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return base64.b64encode(decoded).decode() == data
+
+
+def _unknown_fields(body: dict[str, Any], allowed: set[str]) -> set[str]:
+    return set(body) - allowed
+
+
 def _unprocessable(detail: str) -> httpx.Response:
     return httpx.Response(422, json={"detail": detail})
 
@@ -76,6 +114,9 @@ class FakeMemoryService:
     max_limit: int = 100
     max_bytes: int = 10 * 1024 * 1024
     too_large_detail: str = "checkpoint is 4100 bytes; the limit is 2048 bytes"
+    max_request_bytes: int = 10 * 1024 * 1024
+    # When set, a list page stops once its items exceed this many bytes, like the service.
+    max_page_bytes: int | None = None
     checkpoints: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     writes: dict[tuple[str, str, str, str, int], dict[str, Any]] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
@@ -116,6 +157,12 @@ class FakeMemoryService:
             return _unprocessable(detail)
         method = request.method
         params = request.url.params
+        if method in {"PUT", "POST"} and len(request.content) > self.max_request_bytes:
+            detail = "request body exceeds CHECKPOINT_MAX_REQUEST_BYTES"
+            return httpx.Response(413, json={"detail": detail})
+        allowed_params = LIST_PARAMS if not rest else GET_PARAMS
+        if method == "GET" and (extra := set(params) - allowed_params):
+            return _unprocessable(f"unknown query parameters {sorted(extra)}")
         if not rest and method == "GET":
             return self._list(thread_id, params)
         if not rest and method == "DELETE":
@@ -131,7 +178,19 @@ class FakeMemoryService:
     def _oversized(self, *payloads: dict[str, Any]) -> bool:
         return any(len(base64.b64decode(p["data"])) > self.max_bytes for p in payloads)
 
+    def _invalid_payloads(self, *payloads: dict[str, Any]) -> str | None:
+        for payload in payloads:
+            if extra := _unknown_fields(payload, TYPED_FIELDS):
+                return f"unknown fields {sorted(extra)}"
+            if not _strict_base64(payload):
+                return "data is not standard padded base64"
+        return None
+
     def _put(self, thread_id: str, checkpoint_id: str, body: dict[str, Any]) -> httpx.Response:
+        if extra := _unknown_fields(body, PUT_FIELDS):
+            return _unprocessable(f"unknown fields {sorted(extra)}")
+        if detail := self._invalid_payloads(body["checkpoint"], body["metadata"]):
+            return _unprocessable(detail)
         ns = body["checkpointNs"]
         if checkpoint_id == "latest":
             return _unprocessable("checkpoint id 'latest' is reserved")
@@ -186,6 +245,7 @@ class FakeMemoryService:
             return httpx.Response(422, json={"detail": "limit too large"})
         ns = params.get("checkpointNs")
         before = params.get("before")
+        cursor = _decode_cursor(before) if before else None
         meta_filter = json.loads(params["metadata"]) if "metadata" in params else {}
         keys = sorted(
             (
@@ -193,14 +253,25 @@ class FakeMemoryService:
                 for k in self.checkpoints
                 if k[0] == thread_id
                 and (ns is None or k[1] == ns)
-                and (before is None or k[2] < before)
+                and (
+                    before is None
+                    or (cursor is not None and (k[2], k[1]) < cursor)
+                    or (cursor is None and k[2] < before)
+                )
                 and _contains(self.checkpoints[k]["metadataJson"] or {}, meta_filter)
             ),
-            key=lambda k: k[2],
+            key=lambda k: (k[2], k[1]),
             reverse=True,
         )
-        page = keys[:limit]
-        next_before = page[-1][2] if len(keys) > limit else None
+        page: list[tuple[str, str, str]] = []
+        page_bytes = 0
+        for k in keys[:limit]:
+            size = len(json.dumps(self._response(*k)))
+            if page and self.max_page_bytes is not None and page_bytes + size > self.max_page_bytes:
+                break
+            page.append(k)
+            page_bytes += size
+        next_before = _encode_cursor(page[-1][2], page[-1][1]) if len(keys) > len(page) else None
         return httpx.Response(
             200,
             json={
@@ -210,25 +281,36 @@ class FakeMemoryService:
             },
         )
 
+    def _writes_unprocessable(self, body: dict[str, Any]) -> str | None:
+        writes = body["writes"]
+        if extra := _unknown_fields(body, WRITES_FIELDS) or next(
+            (e for w in writes if (e := _unknown_fields(w, WRITE_FIELDS))), None
+        ):
+            return f"unknown fields {sorted(extra)}"
+        fields = {"checkpointNs": body["checkpointNs"], "taskId": body["taskId"]}
+        fields["taskPath"] = body["taskPath"]
+        if len(writes) > MAX_WRITES:
+            return "too many writes"
+        if len({w["idx"] for w in writes}) != len(writes):
+            return "duplicate idx in one request"
+        return (
+            self._invalid_payloads(*(w["value"] for w in writes))
+            or _too_long(fields)
+            or next((d for w in writes if (d := _too_long({"channel": w["channel"]}))), None)
+        )
+
     def _put_writes(
         self, thread_id: str, checkpoint_id: str, body: dict[str, Any]
     ) -> httpx.Response:
-        ns = body["checkpointNs"]
-        writes = body["writes"]
-        fields = {"checkpointNs": ns, "taskId": body["taskId"], "taskPath": body["taskPath"]}
-        if detail := _too_long(fields) or next(
-            (d for w in writes if (d := _too_long({"channel": w["channel"]}))), None
-        ):
+        if detail := self._writes_unprocessable(body):
             return _unprocessable(detail)
-        if len(writes) > MAX_WRITES:
-            return _unprocessable("too many writes")
-        if len({w["idx"] for w in writes}) != len(writes):
-            return _unprocessable("duplicate idx in one request")
-        if self._oversized(*(w["value"] for w in writes)):
+        ns = body["checkpointNs"]
+        if self._oversized(*(w["value"] for w in body["writes"])):
             return httpx.Response(413, json={"detail": self.too_large_detail})
         if (thread_id, ns, checkpoint_id) not in self.checkpoints:
-            return httpx.Response(404, json={"detail": "checkpoint not found"})
-        for w in writes:
+            not_found = {"error": "CheckpointNotFound", "message": "checkpoint not found"}
+            return httpx.Response(404, json={"detail": not_found})
+        for w in body["writes"]:
             key = (thread_id, ns, checkpoint_id, body["taskId"], w["idx"])
             if w["idx"] >= 0 and key in self.writes:
                 continue

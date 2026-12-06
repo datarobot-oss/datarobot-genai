@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 from typing import Any
 
 import httpx
@@ -30,10 +31,14 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 import datarobot_genai.langgraph.memory_service_checkpointer as msc
 from datarobot_genai.langgraph.memory_service_checkpointer import MemoryServiceCheckpointError
 from datarobot_genai.langgraph.memory_service_checkpointer import (
+    MemoryServiceCheckpointNotFoundError,
+)
+from datarobot_genai.langgraph.memory_service_checkpointer import (
     MemoryServiceCheckpointTooLargeError,
 )
 from datarobot_genai.langgraph.memory_service_checkpointer import MemoryServiceSaver
 from tests.langgraph.fake_memory_service import BASE_URL
+from tests.langgraph.fake_memory_service import CURSOR_PREFIX
 from tests.langgraph.fake_memory_service import SPACE_ID
 from tests.langgraph.fake_memory_service import TOKEN
 from tests.langgraph.fake_memory_service import FakeMemoryService
@@ -232,12 +237,13 @@ def test_list_pages_with_next_before_and_caps_page_size(fake: FakeMemoryService)
     fake.requests.clear()
     limited = list(saver.list(_cfg("t1"), limit=3))
 
-    # THEN two pages are fetched, following nextBefore, and a small limit asks for one page
+    # THEN two pages are fetched, the second with the first page's cursor passed back verbatim
     assert [t.config["configurable"]["checkpoint_id"] for t in everything] == ids[::-1]
     assert len(list_requests) == 2
     assert list_requests[0].url.params["limit"] == str(msc.MAX_PAGE_SIZE)
     assert "before" not in list_requests[0].url.params
-    assert list_requests[1].url.params["before"] == ids[5]
+    cursor = list_requests[1].url.params["before"]
+    assert cursor.startswith(CURSOR_PREFIX) and cursor != ids[5]
     assert len(limited) == 3
     assert len(fake.requests) == 1 and fake.requests[0].url.params["limit"] == "3"
 
@@ -314,10 +320,12 @@ def test_put_writes_for_unknown_checkpoint_raises(fake: FakeMemoryService) -> No
     # GIVEN no stored checkpoint
     saver = _saver(fake)
 
-    # WHEN writes target it, THEN the 404 surfaces as an error
-    with pytest.raises(MemoryServiceCheckpointError) as info:
+    # WHEN writes target it, THEN the service's CheckpointNotFound becomes its own error
+    with pytest.raises(MemoryServiceCheckpointNotFoundError) as info:
         saver.put_writes(_cfg("t1", checkpoint_id="missing"), [("a", 1)], "t")
     assert info.value.status_code == 404
+    assert "CheckpointNotFound" in str(info.value)
+    assert saver.get_tuple(_cfg("t1", checkpoint_id="missing")) is None
 
 
 @pytest.mark.parametrize(
@@ -446,6 +454,7 @@ def test_from_env_names_every_missing_variable(monkeypatch: pytest.MonkeyPatch) 
         {"api_token": ""},
         {"memory_space_id": ""},
         {"max_retries": -1},
+        {"max_writes_request_bytes": 0},
     ],
 )
 def test_constructor_rejects_invalid_arguments(kwargs: dict[str, Any]) -> None:
@@ -757,3 +766,189 @@ def test_too_large_without_server_detail_uses_generic_reason(
     assert "CHECKPOINT_MAX_BYTES" in message
     assert "MiB" not in message
     assert info.value.detail is None
+
+
+def _ids_of(tuples: list[Any]) -> list[str]:
+    return [t.config["configurable"]["checkpoint_id"] for t in tuples]
+
+
+def _chain(saver: MemoryServiceSaver, thread_id: str, n: int) -> list[str]:
+    config = _cfg(thread_id)
+    ids = []
+    for step in range(n):
+        config = _put(saver, config, step)
+        ids.append(config["configurable"]["checkpoint_id"])
+    return ids
+
+
+def test_list_passes_opaque_cursor_back_verbatim(fake: FakeMemoryService) -> None:
+    # GIVEN a service whose first page returns an opaque cursor the client cannot interpret
+    saver = _saver(fake)
+    ids = _chain(saver, "t1", 3)
+    first = json.loads(
+        fake.handle(
+            fake.client().build_request(
+                "GET",
+                f"{BASE_URL}/memory/{SPACE_ID}/checkpoints/t1/",
+                params={"limit": "1", "checkpointNs": ""},
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            )
+        ).content
+    )
+    page_one = {**first, "nextBefore": "opaque~cursor/1=="}
+    fake.injected.append(lambda request: httpx.Response(200, json=page_one))
+    fake.requests.clear()
+
+    # WHEN listing
+    listed = list(saver.list(_cfg("t1")))
+
+    # THEN the second request sends that cursor unchanged as before
+    assert fake.requests[1].url.params["before"] == "opaque~cursor/1=="
+    assert _ids_of(listed)[0] == ids[-1]
+
+
+def test_list_sends_langgraph_before_as_checkpoint_id_first(fake: FakeMemoryService) -> None:
+    # GIVEN three checkpoints
+    saver = _saver(fake)
+    ids = _chain(saver, "t1", 3)
+    fake.requests.clear()
+
+    # WHEN listing before the newest one
+    listed = list(saver.list(_cfg("t1"), before=_cfg("t1", checkpoint_id=ids[2])))
+
+    # THEN the first request carries that checkpoint id as before
+    assert fake.requests[0].url.params["before"] == ids[2]
+    assert _ids_of(listed) == [ids[1], ids[0]]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_list_keeps_paging_through_short_pages(fake: FakeMemoryService, mode: str) -> None:
+    # GIVEN a service that caps pages by bytes, so each page holds one item
+    saver = _saver(fake)
+    ids = _chain(saver, "t1", 6)
+    fake.max_page_bytes = 1
+    fake.requests.clear()
+
+    # WHEN listing everything, then with a limit
+    if mode == "async":
+        everything = [t async for t in saver.alist(_cfg("t1"))]
+        limited = [t async for t in saver.alist(_cfg("t1"), limit=4)]
+    else:
+        everything = list(saver.list(_cfg("t1")))
+        limited = list(saver.list(_cfg("t1"), limit=4))
+
+    # THEN short pages never end the listing early; only the cursor or the limit does
+    assert _ids_of(everything) == ids[::-1]
+    assert _ids_of(limited) == ids[::-1][:4]
+    assert len(fake.requests) == 6 + 4
+
+
+def test_put_writes_splits_by_encoded_size(fake: FakeMemoryService) -> None:
+    # GIVEN a saver with a small byte budget and writes of about 1 KiB each
+    budget = 4096
+    saver = _saver(fake, max_writes_request_bytes=budget)
+    out = _put(saver, _cfg("t1"))
+    fake.requests.clear()
+    writes = [(f"c{i}", "x" * 1000) for i in range(10)]
+
+    # WHEN they are written
+    saver.put_writes(out, writes, "task")
+
+    # THEN each request stays within the budget, order is kept and every write is stored
+    bodies = [_body(r) for r in fake.requests]
+    assert len(bodies) > 1
+    assert all(sum(len(json.dumps(w)) for w in b["writes"]) <= budget for b in bodies)
+    assert [w["idx"] for b in bodies for w in b["writes"]] == list(range(10))
+    tup = saver.get_tuple(out)
+    assert tup is not None and len(tup.pending_writes or []) == 10
+
+
+def test_default_write_budget_stays_under_service_request_cap(fake: FakeMemoryService) -> None:
+    # GIVEN a service request cap and a saver budget below it
+    fake.max_request_bytes = 64 * 1024
+    saver = _saver(fake, max_writes_request_bytes=32 * 1024)
+    out = _put(saver, _cfg("t1"))
+
+    # WHEN a batch far larger than the cap is written
+    saver.put_writes(out, [(f"c{i}", "y" * 1024) for i in range(200)], "task")
+
+    # THEN no request was rejected and every write is stored
+    tup = saver.get_tuple(out)
+    assert tup is not None and len(tup.pending_writes or []) == 200
+
+
+def test_request_over_service_cap_raises_too_large(
+    fake: FakeMemoryService, sleeps: list[float]
+) -> None:
+    # GIVEN a service with a small request size cap
+    fake.max_request_bytes = 1024
+    saver = _saver(fake)
+    cp = empty_checkpoint()
+    cp["channel_values"]["v"] = "z" * 4096
+
+    # WHEN a checkpoint body exceeds it
+    with pytest.raises(MemoryServiceCheckpointTooLargeError) as info:
+        saver.put(_cfg("t1"), cp, {}, {})
+
+    # THEN the server's reason is in the error, which names the request setting
+    assert info.value.detail == "request body exceeds CHECKPOINT_MAX_REQUEST_BYTES"
+    assert "CHECKPOINT_MAX_REQUEST_BYTES" in str(info.value)
+    assert sleeps == []
+
+
+def test_client_sends_only_contract_fields(fake: FakeMemoryService) -> None:
+    # GIVEN a saver
+    saver = _saver(fake)
+
+    # WHEN it stores a checkpoint and writes
+    out = _put(saver, _cfg("t1"))
+    saver.put_writes(out, [("a", 1)], "task")
+
+    # THEN the bodies hold exactly the contract fields
+    put_body, writes_body = _body(fake.requests[0]), _body(fake.requests[1])
+    assert set(put_body) == {
+        "checkpointNs",
+        "parentCheckpointId",
+        "checkpoint",
+        "metadata",
+        "metadataJson",
+    }
+    assert set(put_body["checkpoint"]) == {"type", "data"}
+    assert set(writes_body) == {"checkpointNs", "taskId", "taskPath", "writes"}
+    assert set(writes_body["writes"][0]) == {"idx", "channel", "value"}
+    assert set(writes_body["writes"][0]["value"]) == {"type", "data"}
+
+
+def test_fake_service_rejects_unknown_fields(fake: FakeMemoryService) -> None:
+    # GIVEN a stored checkpoint
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+    body = _body(fake.requests[0])
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    url = f"{BASE_URL}/memory/{SPACE_ID}/checkpoints/t1/{out['configurable']['checkpoint_id']}/"
+
+    # WHEN a request carries a field outside the contract
+    status = fake.client().put(url, json={**body, "extra": 1}, headers=headers).status_code
+
+    # THEN it is rejected like the service does, so the other tests prove the client is strict
+    assert status == 422
+
+
+def test_payload_data_is_standard_padded_base64(fake: FakeMemoryService) -> None:
+    # GIVEN payloads of several lengths, so some encodings need padding
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+    saver.put_writes(out, [("a", b"\xfb\xff"), ("b", "x" * 200)], "task")
+
+    # WHEN inspecting every payload on the wire
+    payloads = [_body(fake.requests[0])["checkpoint"], _body(fake.requests[0])["metadata"]]
+    payloads += [w["value"] for w in _body(fake.requests[1])["writes"]]
+
+    # THEN each is standard base64 with padding and no line breaks
+    pattern = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
+    for payload in payloads:
+        data = payload["data"]
+        assert pattern.fullmatch(data)
+        assert len(data) % 4 == 0
+        assert "\n" not in data
+        assert base64.b64encode(base64.b64decode(data, validate=True)).decode() == data
