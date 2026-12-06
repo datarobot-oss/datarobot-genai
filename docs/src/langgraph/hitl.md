@@ -80,7 +80,8 @@ Notes:
 - `list()` needs a `thread_id` in the config, because the API lists one thread at a time.
 - `list(filter=...)` uses JSON containment, like LangGraph's Postgres saver: `{"parents": {"": "abc"}}` matches metadata whose `parents` object includes that key and value, and `{"tags": ["a"]}` matches a `tags` list that includes `"a"`. Booleans and numbers never match each other.
 - `thread_id` and `checkpoint_id` cannot contain `/`, `checkpoint_id` cannot be `latest`, and IDs have length limits (thread 512, checkpoint 256, namespace 1024, task ID 256, task path 1024, channel 512 characters). The saver raises `ValueError` before sending a request that breaks these rules.
-- Each checkpoint is stored whole. When a checkpoint, a write or the metadata is larger than the service's `CHECKPOINT_MAX_BYTES` (10 MiB by default), the saver raises `MemoryServiceCheckpointTooLargeError`.
+- Each checkpoint is stored whole. When a checkpoint, a write or the metadata is larger than the service allows (its `CHECKPOINT_MAX_BYTES` setting), the saver raises `MemoryServiceCheckpointTooLargeError` with the service's reason.
+- The service may keep only the newest checkpoints of each thread (its `CHECKPOINT_KEEP_LAST` setting, 20 by default). `list()` history is bounded by that number, and you cannot resume from or time travel to a checkpoint older than the newest N.
 - Batches of more than 1000 pending writes are sent in several requests, in order.
 
 ## What clients see in the event stream

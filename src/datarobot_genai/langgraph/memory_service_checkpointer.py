@@ -76,6 +76,7 @@ _RETRY_EXCEPTIONS: tuple[type[Exception], ...] = (
 )
 _MAX_BACKOFF_SECONDS = 30.0
 _MAX_ERROR_DETAIL_CHARS = 500
+_TOO_LARGE_FALLBACK = "payload exceeds the memory service's checkpoint size limit"
 
 
 class MemoryServiceCheckpointError(RuntimeError):
@@ -473,13 +474,14 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
     def _error(self, request: _Request, response: httpx.Response) -> MemoryServiceCheckpointError:
         detail = _error_detail(response)
         if response.status_code == 413:
+            server_detail = detail.strip() or None
+            reason = server_detail or _TOO_LARGE_FALLBACK
             msg = (
                 f"Memory Service checkpoint request {request.method} {request.path} was rejected "
-                "because a checkpoint, write value or metadata exceeds the service's "
-                "CHECKPOINT_MAX_BYTES limit (10 MiB by default). Keep large data out of graph "
-                f"state. Server detail: {detail}"
+                f"as too large: {reason}. The limit is the service's CHECKPOINT_MAX_BYTES "
+                "setting; keep large data out of graph state."
             )
-            return MemoryServiceCheckpointTooLargeError(msg, status_code=413, detail=detail)
+            return MemoryServiceCheckpointTooLargeError(msg, status_code=413, detail=server_detail)
         msg = (
             f"Memory Service checkpoint request {request.method} {request.path} failed with "
             f"HTTP {response.status_code}: {detail}"

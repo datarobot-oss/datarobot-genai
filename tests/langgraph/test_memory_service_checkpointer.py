@@ -721,8 +721,39 @@ def test_payload_over_service_limit_raises_too_large(
                 meta["note"] = big
             saver.put(_cfg("t1"), cp, meta, {})
 
-    # THEN the error is the size error, names the limit, and is not retried
+    # THEN the size error carries the server's reason, names the setting, and is not retried
     assert info.value.status_code == 413
+    assert info.value.detail == fake.too_large_detail
+    assert fake.too_large_detail in str(info.value)
     assert "CHECKPOINT_MAX_BYTES" in str(info.value)
+    assert "MiB" not in str(info.value)
     assert isinstance(info.value, MemoryServiceCheckpointError)
     assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(413),
+        httpx.Response(413, json={"detail": ""}),
+        httpx.Response(413, text="   "),
+    ],
+    ids=["no-body", "empty-detail", "blank-text"],
+)
+def test_too_large_without_server_detail_uses_generic_reason(
+    fake: FakeMemoryService, response: httpx.Response
+) -> None:
+    # GIVEN a service that answers 413 with no usable detail
+    saver = _saver(fake)
+    fake.injected.append(lambda request: response)
+
+    # WHEN a checkpoint is stored
+    with pytest.raises(MemoryServiceCheckpointTooLargeError) as info:
+        _put(saver, _cfg("t1"))
+
+    # THEN the message falls back to a generic reason and still names the setting, not a size
+    message = str(info.value)
+    assert "payload exceeds the memory service's checkpoint size limit" in message
+    assert "CHECKPOINT_MAX_BYTES" in message
+    assert "MiB" not in message
+    assert info.value.detail is None

@@ -75,6 +75,7 @@ class FakeMemoryService:
     token: str = TOKEN
     max_limit: int = 100
     max_bytes: int = 10 * 1024 * 1024
+    too_large_detail: str = "checkpoint is 4100 bytes; the limit is 2048 bytes"
     checkpoints: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     writes: dict[tuple[str, str, str, str, int], dict[str, Any]] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
@@ -138,7 +139,7 @@ class FakeMemoryService:
             return _unprocessable(detail)
         meta_size = len(json.dumps(body["metadataJson"]).encode())
         if meta_size > self.max_bytes or self._oversized(body["checkpoint"], body["metadata"]):
-            return httpx.Response(413, json={"detail": "payload exceeds CHECKPOINT_MAX_BYTES"})
+            return httpx.Response(413, json={"detail": self.too_large_detail})
         self.checkpoints[(thread_id, ns, checkpoint_id)] = {**body, "checkpointId": checkpoint_id}
         return httpx.Response(
             200, json={"threadId": thread_id, "checkpointNs": ns, "checkpointId": checkpoint_id}
@@ -224,7 +225,7 @@ class FakeMemoryService:
         if len({w["idx"] for w in writes}) != len(writes):
             return _unprocessable("duplicate idx in one request")
         if self._oversized(*(w["value"] for w in writes)):
-            return httpx.Response(413, json={"detail": "payload exceeds CHECKPOINT_MAX_BYTES"})
+            return httpx.Response(413, json={"detail": self.too_large_detail})
         if (thread_id, ns, checkpoint_id) not in self.checkpoints:
             return httpx.Response(404, json={"detail": "checkpoint not found"})
         for w in writes:
