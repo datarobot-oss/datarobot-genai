@@ -1186,7 +1186,7 @@ wheels = [
 
 [[package]]
 name = "datarobot-genai"
-version = "0.34.3"
+version = "0.34.4"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -1364,6 +1364,7 @@ langgraph = [
     { name = "datarobot", extra = ["core"] },
     { name = "datarobot-moderations", extra = ["all"] },
     { name = "datarobot-predict" },
+    { name = "httpx" },
     { name = "httpx-retries" },
     { name = "langchain-mcp-adapters" },
     { name = "langgraph" },
@@ -1498,6 +1499,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'drmcpbase'", specifier = ">=0.28.1,<1.0.0" },
     { name = "httpx", marker = "extra == 'drmcputils'", specifier = ">=0.28.1,<1.0.0" },
     { name = "httpx", marker = "extra == 'drtools'", specifier = ">=0.28.1,<1.0.0" },
+    { name = "httpx", marker = "extra == 'langgraph'", specifier = ">=0.28.1,<1.0.0" },
     { name = "httpx-retries", marker = "extra == 'core'", specifier = ">=0.4.0" },
     { name = "httpx-retries", marker = "extra == 'crewai'", specifier = ">=0.4.0" },
     { name = "httpx-retries", marker = "extra == 'dragent'", specifier = ">=0.4.0" },

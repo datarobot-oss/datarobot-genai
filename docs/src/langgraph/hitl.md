@@ -36,6 +36,7 @@ flowchart TD
 | Option | Constructor | Resume across requests? | Typical use |
 |--------|-------------|-------------------------|-------------|
 | **None** (default) | omit `checkpointer` | No | Graphs without `interrupt()` / HITL |
+| **Memory Service** | `checkpointer=MemoryServiceSaver.from_env()` | Yes, across restarts and replicas | Deployed agents on DataRobot |
 | **Any saver** | `checkpointer=...` | Depends on saver | E2E (`InMemorySaver`), DR FS, Postgres, etc. |
 
 **1. No checkpointer** (default):
@@ -53,6 +54,31 @@ HITL_CHECKPOINTER = InMemorySaver()
 
 agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
 ```
+
+**3. DataRobot Memory Service (durable)**: checkpoints live in a memory space, so a paused run resumes after a restart or on another replica. Switching from `InMemorySaver` is one line:
+
+```python
+from datarobot_genai.langgraph.memory_service_checkpointer import MemoryServiceSaver
+
+HITL_CHECKPOINTER = MemoryServiceSaver.from_env()  # was: InMemorySaver()
+
+agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
+```
+
+`from_env()` reads these variables; pass `endpoint=`, `api_token=` or `memory_space_id=` to override any of them:
+
+| Variable | Meaning |
+|----------|---------|
+| `DATAROBOT_ENDPOINT` | DataRobot API endpoint, for example `https://app.datarobot.com/api/v2`. The saver calls the Memory Service at `{DATAROBOT_ENDPOINT}/memory`. |
+| `DATAROBOT_API_TOKEN` | API token. The memory space's access checks apply to it; the agent never holds database credentials. |
+| `AGENT_MEMORY_SPACE_ID` | ID of an existing memory space, the same one agent memory uses. The saver does not create memory spaces. |
+
+Notes:
+
+- The Memory Service must expose the checkpoint API (`/{memory_space_id}/checkpoints/...`).
+- Timeouts, connection errors, HTTP 429 and HTTP 5xx are retried with exponential backoff. Other errors raise `MemoryServiceCheckpointError`; the saver never falls back to in-memory state.
+- `list()` needs a `thread_id` in the config, because the API lists one thread at a time.
+- Each checkpoint is stored whole, and the service caps the size of one checkpoint or write (10 MiB by default).
 
 ## What clients see in the event stream
 

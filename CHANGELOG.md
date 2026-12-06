@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.34.4 - 2026-12-05
+- `langgraph`: Add `MemoryServiceSaver`, a LangGraph checkpointer that stores checkpoints and
+  pending writes in a DataRobot Memory Service memory space, so interrupted runs resume after a
+  restart or on another replica. Pass `checkpointer=MemoryServiceSaver.from_env()` in place of
+  `InMemorySaver()`. `from_env()` reads `DATAROBOT_ENDPOINT`, `DATAROBOT_API_TOKEN` and
+  `AGENT_MEMORY_SPACE_ID`. It needs a Memory Service that serves the checkpoint API.
+- `langgraph`: The `langgraph` extra now lists `httpx` directly. It was already installed through
+  `httpx-retries`.
+
 ## 0.34.3 - 2026-11-26
 - `dragent`: `mcp_client_with_xaa_support` exchanges the newest caller token its MCP session has
   seen. Each call hands the session its request's token, and the session keeps it unless it
