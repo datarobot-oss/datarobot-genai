@@ -76,15 +76,17 @@ agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
 Notes:
 
 - The Memory Service must expose the checkpoint API (`/{memory_space_id}/checkpoints/...`).
-- Timeouts, connection errors, HTTP 429 and HTTP 5xx are retried with exponential backoff. Other errors raise `MemoryServiceCheckpointError`; the saver never falls back to in-memory state.
-- `list()` needs a `thread_id` in the config, because the API lists one thread at a time.
-- `list(filter=...)` uses JSON containment, like LangGraph's Postgres saver: `{"parents": {"": "abc"}}` matches metadata whose `parents` object includes that key and value, and `{"tags": ["a"]}` matches a `tags` list that includes `"a"`. Booleans and numbers never match each other.
-- `thread_id` and `checkpoint_id` cannot contain `/`, `checkpoint_id` cannot be `latest`, and IDs have length limits (thread 512, checkpoint 256, namespace 1024, task ID 256, task path 1024, channel 512 characters). The saver raises `ValueError` before sending a request that breaks these rules.
-- Each checkpoint is stored whole. When a checkpoint, a write, the metadata or a whole request is larger than the service allows (its `CHECKPOINT_MAX_BYTES` and `CHECKPOINT_MAX_REQUEST_BYTES` settings), the saver raises `MemoryServiceCheckpointTooLargeError` with the service's reason.
-- The service may keep only the newest checkpoints of each thread (its `CHECKPOINT_KEEP_LAST` setting, 20 by default). `list()` history is bounded by that number, and you cannot resume from or time travel to a checkpoint older than the newest N.
-- Large batches of pending writes are sent in several requests, in order: at most 1000 writes and `max_writes_request_bytes` (8 MiB by default) of encoded writes per request. Keep that budget below the service's `CHECKPOINT_MAX_REQUEST_BYTES`.
+- The saver's own HTTP clients retry timeouts, connection errors, HTTP 429 and HTTP 5xx with exponential backoff, honouring `Retry-After`. A client you pass with `client=` or `async_client=` is used as it is and retries only if its transport does. Other errors raise `MemoryServiceCheckpointError`; the saver never falls back to in-memory state.
+- `get_tuple()` returns `None` only when the service says the checkpoint does not exist. Any other 404, such as a wrong endpoint or a missing memory space, raises.
+- `thread_id`, `checkpoint_ns` and `checkpoint_id` can be strings, ints or UUIDs; they are sent as `str()`. `thread_id` and `checkpoint_id` cannot contain `/`, `checkpoint_id` cannot be `latest`, and IDs have length limits (thread 512, checkpoint 256, namespace 1024, task ID 256, task path 1024, channel 512 characters). The saver raises `ValueError` before sending a request that breaks these rules.
+- `list()` needs a `thread_id` in the config, because the API lists one thread at a time. It follows the service's paging cursor until there are no more pages or `limit` is reached; a page can be shorter than `limit` when its checkpoints are large. With a `checkpoint_id` in the config it reads only that checkpoint.
+- `list(filter=...)`: top-level values that are JSON scalars (strings, numbers, booleans, null) are matched by the service. Objects, lists and values that are not JSON are compared by equality on the client against the loaded metadata, as in LangGraph's in-memory saver.
+- Each `put()` stores the whole checkpoint, including channel values that did not change. A long thread whose state keeps growing, such as a message list, can reach the service's size limit. Keep large data such as documents and files out of graph state. Storing each channel value once per version is possible future work.
+- When a checkpoint, a write, the metadata or a whole request is larger than the service allows (its `CHECKPOINT_MAX_BYTES` and `CHECKPOINT_MAX_REQUEST_BYTES` settings), the saver raises `MemoryServiceCheckpointTooLargeError` with the service's reason.
+- Each `put_writes()` call is sent as one request, so it is stored completely or not at all. A call with more than 1000 writes, or larger than `max_writes_request_bytes` (8 MiB by default, keep it below the service's `CHECKPOINT_MAX_REQUEST_BYTES`), raises `MemoryServiceCheckpointTooLargeError` before anything is sent.
 - Writes to a checkpoint the service does not have raise `MemoryServiceCheckpointNotFoundError`. LangGraph always stores a checkpoint before its writes, so this means the checkpoint was deleted or pruned.
-- `list()` follows the service's paging cursor until there are no more pages or `limit` is reached. A page can be shorter than `limit` when its checkpoints are large.
+- The service may keep only the newest checkpoints of each thread (its `CHECKPOINT_KEEP_LAST` setting, 20 by default). `list()` history is bounded by that number, and you cannot resume from or time travel to a checkpoint older than the newest N.
+- `delete_thread()` succeeds for a thread with no checkpoints. It raises when the memory space is missing.
 
 ## What clients see in the event stream
 

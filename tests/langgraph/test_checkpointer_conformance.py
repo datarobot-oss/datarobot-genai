@@ -94,8 +94,8 @@ def _memory_service_saver() -> BaseCheckpointSaver:
         endpoint=BASE_URL,
         api_token=TOKEN,
         memory_space_id=SPACE_ID,
-        client=fake.client(),
-        async_client=fake.async_client(),
+        transport=fake.transport(),
+        async_transport=fake.transport(),
     )
 
 

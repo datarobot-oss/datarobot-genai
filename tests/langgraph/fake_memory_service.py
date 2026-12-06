@@ -94,6 +94,11 @@ def _unknown_fields(body: dict[str, Any], allowed: set[str]) -> set[str]:
     return set(body) - allowed
 
 
+def _checkpoint_not_found() -> httpx.Response:
+    detail = {"error": "CheckpointNotFound", "message": "checkpoint not found"}
+    return httpx.Response(404, json={"detail": detail})
+
+
 def _unprocessable(detail: str) -> httpx.Response:
     return httpx.Response(422, json={"detail": detail})
 
@@ -233,10 +238,10 @@ class FakeMemoryService:
         if checkpoint_id == "latest":
             ids = [c for (t, n, c) in self.checkpoints if t == thread_id and n == ns]
             if not ids:
-                return httpx.Response(404, json={"detail": "not found"})
+                return _checkpoint_not_found()
             checkpoint_id = max(ids)
         if (thread_id, ns, checkpoint_id) not in self.checkpoints:
-            return httpx.Response(404, json={"detail": "not found"})
+            return _checkpoint_not_found()
         return httpx.Response(200, json=self._response(thread_id, ns, checkpoint_id))
 
     def _list(self, thread_id: str, params: httpx.QueryParams) -> httpx.Response:
@@ -308,8 +313,7 @@ class FakeMemoryService:
         if self._oversized(*(w["value"] for w in body["writes"])):
             return httpx.Response(413, json={"detail": self.too_large_detail})
         if (thread_id, ns, checkpoint_id) not in self.checkpoints:
-            not_found = {"error": "CheckpointNotFound", "message": "checkpoint not found"}
-            return httpx.Response(404, json={"detail": not_found})
+            return _checkpoint_not_found()
         for w in body["writes"]:
             key = (thread_id, ns, checkpoint_id, body["taskId"], w["idx"])
             if w["idx"] >= 0 and key in self.writes:

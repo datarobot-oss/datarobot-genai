@@ -24,9 +24,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
+import math
 import os
-import random
-import time
+import weakref
 from collections.abc import AsyncIterator
 from collections.abc import Iterator
 from collections.abc import Sequence
@@ -36,6 +37,8 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from httpx_retries import Retry
+from httpx_retries import RetryTransport
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import WRITES_IDX_MAP
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -45,8 +48,11 @@ from langgraph.checkpoint.base import Checkpoint
 from langgraph.checkpoint.base import CheckpointMetadata
 from langgraph.checkpoint.base import CheckpointTuple
 from langgraph.checkpoint.base import SerializerProtocol
-from langgraph.checkpoint.base import get_checkpoint_id
 from langgraph.checkpoint.base import get_checkpoint_metadata
+
+from datarobot_genai.langgraph.checkpoint_versions import next_channel_version
+
+logger = logging.getLogger(__name__)
 
 ENDPOINT_ENV = "DATAROBOT_ENDPOINT"
 API_TOKEN_ENV = "DATAROBOT_API_TOKEN"
@@ -56,11 +62,11 @@ MEMORY_SPACE_ID_ENV = "AGENT_MEMORY_SPACE_ID"
 DEFAULT_BASE_PATH = "memory"
 # Server-side cap on ``limit`` for list requests.
 MAX_PAGE_SIZE = 100
-# Server-side cap on writes in one request; larger batches are split.
+# Server-side cap on writes in one request.
 MAX_WRITES_PER_REQUEST = 1000
-# Client budget for the encoded writes in one request, below the server's request size cap.
+# Largest encoded put_writes request the saver sends, below the server's request size cap.
 DEFAULT_MAX_WRITES_REQUEST_BYTES = 8 * 1024 * 1024
-# Error name the service returns when writes target a checkpoint that does not exist.
+# Error name the service returns for a checkpoint it does not have.
 CHECKPOINT_NOT_FOUND_ERROR = "CheckpointNotFound"
 # Server-side length bounds, in characters.
 MAX_THREAD_ID_LENGTH = 512
@@ -71,8 +77,8 @@ MAX_TASK_PATH_LENGTH = 1024
 MAX_CHANNEL_LENGTH = 512
 # Path word the service reserves for the newest checkpoint.
 RESERVED_CHECKPOINT_ID = "latest"
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_RETRY_EXCEPTIONS: tuple[type[Exception], ...] = (
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+RETRY_EXCEPTIONS: tuple[type[Exception], ...] = (
     httpx.TimeoutException,
     httpx.NetworkError,
     httpx.RemoteProtocolError,
@@ -81,13 +87,14 @@ _RETRY_EXCEPTIONS: tuple[type[Exception], ...] = (
 _MAX_BACKOFF_SECONDS = 30.0
 _MAX_ERROR_DETAIL_CHARS = 500
 _TOO_LARGE_FALLBACK = "payload exceeds the memory service's checkpoint size limit"
+_DROP = object()
 
 
 class MemoryServiceCheckpointError(RuntimeError):
     """A Memory Service checkpoint request failed.
 
     ``status_code`` is the HTTP status of the last response, or ``None`` when no response
-    arrived (timeout or connection error after all retries).
+    arrived (timeout or connection error after all retries) or the saver refused to send.
     """
 
     def __init__(
@@ -103,7 +110,11 @@ class MemoryServiceCheckpointError(RuntimeError):
 
 
 class MemoryServiceCheckpointTooLargeError(MemoryServiceCheckpointError):
-    """The service rejected a checkpoint, write or metadata over its size limit (HTTP 413)."""
+    """A checkpoint, write batch or metadata is over a size or count limit.
+
+    Raised for HTTP 413 from the service, and before sending when one ``put_writes`` call
+    exceeds 1000 writes or ``max_writes_request_bytes``.
+    """
 
 
 class MemoryServiceCheckpointNotFoundError(MemoryServiceCheckpointError):
@@ -116,7 +127,7 @@ class _Request:
     path: str
     params: dict[str, str] = field(default_factory=dict)
     body: dict[str, Any] | None = None
-    not_found_ok: bool = False
+    missing_checkpoint_ok: bool = False
 
 
 def _check_length(value: str, name: str, max_length: int) -> str:
@@ -126,29 +137,41 @@ def _check_length(value: str, name: str, max_length: int) -> str:
     return value
 
 
-def _segment(value: str, name: str, max_length: int | None = None) -> str:
-    if not value:
-        msg = f"{name} must be a non-empty string."
+def _segment(value: Any, name: str, max_length: int | None = None) -> str:
+    text = "" if value is None else str(value)
+    if not text:
+        msg = f"{name} must be non-empty."
         raise ValueError(msg)
     if max_length is not None:
-        _check_length(value, name, max_length)
+        _check_length(text, name, max_length)
         # The service cannot route a path segment holding "/", even percent-encoded.
-        if "/" in value:
-            msg = f"{name} {value!r} contains '/', which the Memory Service cannot address."
+        if "/" in text:
+            msg = f"{name} {text!r} contains '/', which the Memory Service cannot address."
             raise ValueError(msg)
-    return quote(value, safe="")
+    return quote(text, safe="")
 
 
-def _checkpoint_segment(checkpoint_id: str) -> str:
-    if checkpoint_id == RESERVED_CHECKPOINT_ID:
-        msg = f"checkpoint_id {checkpoint_id!r} is reserved by the Memory Service."
+def _checkpoint_segment(checkpoint_id: Any) -> str:
+    if str(checkpoint_id) == RESERVED_CHECKPOINT_ID:
+        msg = f"checkpoint_id {RESERVED_CHECKPOINT_ID!r} is reserved by the Memory Service."
         raise ValueError(msg)
     return _segment(checkpoint_id, "checkpoint_id", MAX_CHECKPOINT_ID_LENGTH)
 
 
+def _thread_id(config: RunnableConfig) -> str:
+    return str(config["configurable"]["thread_id"])
+
+
+def _config_checkpoint_id(config: RunnableConfig) -> str | None:
+    value = config["configurable"].get("checkpoint_id")
+    return None if value is None or value == "" else str(value)
+
+
 def _namespace(config: RunnableConfig, default: str | None = "") -> str | None:
     ns = config["configurable"].get("checkpoint_ns", default)
-    return None if ns is None else _check_length(ns, "checkpoint_ns", MAX_CHECKPOINT_NS_LENGTH)
+    if ns is None:
+        return None
+    return _check_length(str(ns), "checkpoint_ns", MAX_CHECKPOINT_NS_LENGTH)
 
 
 def _encode_typed(typed: tuple[str, bytes]) -> dict[str, str]:
@@ -159,16 +182,29 @@ def _decode_typed(payload: dict[str, Any]) -> tuple[str, bytes]:
     return payload["type"], base64.b64decode(payload["data"])
 
 
-def _is_json_value(value: Any) -> bool:
-    try:
-        json.dumps(value, allow_nan=False)
-    except (TypeError, ValueError):
-        return False
-    return True
+def _json_safe(value: Any) -> Any:
+    """Return ``value`` with every leaf that is not plain JSON removed, or ``_DROP``."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _DROP
+    if isinstance(value, dict):
+        cleaned = {k: _json_safe(v) for k, v in value.items() if isinstance(k, str)}
+        return {k: v for k, v in cleaned.items() if v is not _DROP}
+    if isinstance(value, (list, tuple)):
+        return [c for c in (_json_safe(v) for v in value) if c is not _DROP]
+    return _DROP
 
 
 def _json_metadata(metadata: CheckpointMetadata) -> dict[str, Any]:
-    return {k: v for k, v in metadata.items() if _is_json_value(v)}
+    cleaned = _json_safe(dict(metadata))
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _is_scalar_json(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return value is None or isinstance(value, (str, bool, int))
 
 
 def _error_detail(response: httpx.Response) -> str:
@@ -183,31 +219,18 @@ def _error_detail(response: httpx.Response) -> str:
     return str(body)[:_MAX_ERROR_DETAIL_CHARS]
 
 
-def _retry_after_seconds(response: httpx.Response) -> float | None:
-    value = response.headers.get("Retry-After")
-    if value is None:
-        return None
+def _error_name(response: httpx.Response) -> str | None:
     try:
-        return max(0.0, float(value))
+        body = response.json()
     except ValueError:
         return None
-
-
-def _chunk_writes(writes: list[dict[str, Any]], max_bytes: int) -> list[list[dict[str, Any]]]:
-    chunks: list[list[dict[str, Any]]] = []
-    current: list[dict[str, Any]] = []
-    current_bytes = 0
-    for write in writes:
-        size = len(json.dumps(write))
-        if current and (len(current) >= MAX_WRITES_PER_REQUEST or current_bytes + size > max_bytes):
-            chunks.append(current)
-            current, current_bytes = [], 0
-        # A single write over the budget still goes alone; the service answers 413 if it must.
-        current.append(write)
-        current_bytes += size
-    if current:
-        chunks.append(current)
-    return chunks
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail")
+    if isinstance(detail, dict) and isinstance(detail.get("error"), str):
+        return str(detail["error"])
+    error = body.get("error")
+    return error if isinstance(error, str) else None
 
 
 def _matches_filter(metadata: CheckpointMetadata, query: dict[str, Any]) -> bool:
@@ -236,29 +259,39 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
 
     - Each ``put`` stores the whole checkpoint (including ``channel_values``) as one
       ``serde.dumps_typed`` payload, keyed by ``thread_id``, ``checkpoint_ns`` and
-      ``checkpoint_id``. Payloads are opaque to the service and limited in size by it.
-    - ``put_writes`` sends each write with its index. Regular writes use their position in
-      the batch; LangGraph's special channels use the negative index from ``WRITES_IDX_MAP``.
-      The service keeps the first value for a non-negative index and overwrites on a negative
-      one, the same rule as LangGraph's in-memory saver.
-    - ``list`` needs a ``thread_id`` because the API lists one thread at a time.
-    - ``list(filter=...)`` uses JSON containment on the server, like LangGraph's Postgres saver:
-      a nested object or list in the filter matches when the stored value contains it.
-    - Large ``put_writes`` batches are sent in several requests, in order: at most 1000 writes
-      and ``max_writes_request_bytes`` of encoded writes per request.
-    - ``list`` follows the service's opaque ``nextBefore`` cursor until it is null or ``limit``
-      is reached; pages may be shorter than ``limit``.
-    - IDs are checked before sending: ``thread_id`` and ``checkpoint_id`` cannot contain ``/``,
-      ``checkpoint_id`` cannot be ``latest``, and the service's length bounds apply.
+      ``checkpoint_id``. Unchanged channel values are stored again with every checkpoint, so a
+      long thread whose values keep growing (for example a message list) can reach the
+      service's size limit. Keep large data, such as documents or files, out of graph state.
+      Storing channel values once per version is possible future work.
+    - ``put_writes`` sends each call as one request, so a call is stored completely or not at
+      all. Regular writes use their position in the batch; LangGraph's special channels use the
+      negative index from ``WRITES_IDX_MAP``. The service keeps the first value for a
+      non-negative index and overwrites on a negative one, the same rule as LangGraph's
+      in-memory saver. A call over 1000 writes or ``max_writes_request_bytes`` raises
+      :class:`MemoryServiceCheckpointTooLargeError` before anything is sent.
+    - ``list`` needs a ``thread_id`` because the API lists one thread at a time. It follows the
+      service's opaque ``nextBefore`` cursor until it is null or ``limit`` is reached; pages may
+      be shorter than ``limit``. With a ``checkpoint_id`` in the config it reads only that
+      checkpoint.
+    - ``list(filter=...)``: top-level values that are JSON scalars are matched by the service;
+      other values (objects, lists, values that are not JSON) are compared by equality on the
+      client against the loaded metadata, like LangGraph's in-memory saver.
+    - ``thread_id``, ``checkpoint_ns`` and ``checkpoint_id`` may be strings or values such as
+      ints or UUIDs, which are converted with ``str()``. They are checked before sending:
+      ``thread_id`` and ``checkpoint_id`` cannot contain ``/``, ``checkpoint_id`` cannot be
+      ``latest``, and the service's length bounds apply.
 
-    **Errors**
+    **Errors and retries**
 
-    Timeouts, connection errors, HTTP 429 and HTTP 5xx are retried with exponential backoff
-    (every request is idempotent). Any other error raises :class:`MemoryServiceCheckpointError`;
-    HTTP 413 (over the service's ``CHECKPOINT_MAX_BYTES`` or ``CHECKPOINT_MAX_REQUEST_BYTES``)
-    raises :class:`MemoryServiceCheckpointTooLargeError`, and writes to a checkpoint the service
-    does not have raise :class:`MemoryServiceCheckpointNotFoundError`.
-    A missing checkpoint on ``get_tuple`` returns ``None``.
+    Clients the saver creates retry timeouts, connection errors, HTTP 429 and HTTP 5xx with
+    exponential backoff, honouring ``Retry-After`` (seconds or an HTTP date); every request is
+    idempotent. Clients passed in with ``client=`` or ``async_client=`` are used as they are and
+    retry only if their own transport does. Any other error raises
+    :class:`MemoryServiceCheckpointError`; HTTP 413 raises
+    :class:`MemoryServiceCheckpointTooLargeError` with the service's reason, and writes to a
+    checkpoint the service does not have raise :class:`MemoryServiceCheckpointNotFoundError`.
+    ``get_tuple`` returns ``None`` only when the service answers ``CheckpointNotFound``; any
+    other 404 (a wrong endpoint or a missing memory space) raises.
     """
 
     def __init__(
@@ -275,6 +308,8 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         max_writes_request_bytes: int = DEFAULT_MAX_WRITES_REQUEST_BYTES,
         client: httpx.Client | None = None,
         async_client: httpx.AsyncClient | None = None,
+        transport: httpx.BaseTransport | None = None,
+        async_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """Initialize the saver.
 
@@ -284,14 +319,20 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         :param base_path: Memory Service mount under ``endpoint``; defaults to ``memory``.
         :param serde: optional serializer; defaults to LangGraph's.
         :param timeout: per-request timeout in seconds for clients the saver creates.
-        :param max_retries: retries after the first attempt for retryable failures.
-        :param backoff_factor: first backoff in seconds; doubles each retry, with jitter.
-        :param max_writes_request_bytes: budget for the encoded writes in one ``put_writes``
-            request; larger batches are split. Keep it below the service's
-            ``CHECKPOINT_MAX_REQUEST_BYTES``.
-        :param client: optional ``httpx.Client`` for sync calls; the caller owns it.
-        :param async_client: optional ``httpx.AsyncClient`` for async calls; the caller owns it.
-        :raises ValueError: if ``endpoint``, ``api_token`` or ``memory_space_id`` is empty.
+        :param max_retries: retries after the first attempt, for clients the saver creates.
+        :param backoff_factor: base backoff in seconds; retry n waits between
+            ``backoff_factor * 2**(n-1)`` and ``backoff_factor * 2**n``.
+        :param max_writes_request_bytes: largest encoded ``put_writes`` request the saver sends.
+            Keep it below the service's ``CHECKPOINT_MAX_REQUEST_BYTES``.
+        :param client: optional ``httpx.Client`` for sync calls; the caller owns it and its
+            retry behaviour.
+        :param async_client: optional ``httpx.AsyncClient`` for async calls; the caller owns it
+            and its retry behaviour.
+        :param transport: base transport for the sync client the saver creates; the saver wraps
+            it with retries. Cannot be combined with ``client``.
+        :param async_transport: base transport for the async clients the saver creates; the saver
+            wraps it with retries. Cannot be combined with ``async_client``.
+        :raises ValueError: if a required value is missing or an argument is invalid.
         """
         if not endpoint:
             raise ValueError("endpoint must be set (see DATAROBOT_ENDPOINT).")
@@ -303,6 +344,10 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
             raise ValueError("max_retries must be >= 0.")
         if max_writes_request_bytes <= 0:
             raise ValueError("max_writes_request_bytes must be > 0.")
+        if client is not None and transport is not None:
+            raise ValueError("Pass either client or transport, not both.")
+        if async_client is not None and async_transport is not None:
+            raise ValueError("Pass either async_client or async_transport, not both.")
         super().__init__(serde=serde)
         self.base_url = f"{endpoint.rstrip('/')}/{base_path.strip('/')}"
         self.memory_space_id = memory_space_id
@@ -312,14 +357,27 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
             "Accept": "application/json",
         }
         self._timeout = timeout
-        self._max_retries = max_retries
-        self._backoff_factor = backoff_factor
+        self._retry = Retry(
+            total=max_retries,
+            backoff_factor=backoff_factor,
+            backoff_jitter=0.5,
+            max_backoff_wait=_MAX_BACKOFF_SECONDS,
+            respect_retry_after_header=True,
+            status_forcelist=sorted(RETRY_STATUSES),
+            allowed_methods=["GET", "PUT", "POST", "DELETE"],
+            retry_on_exceptions=RETRY_EXCEPTIONS,
+        )
         self._max_writes_request_bytes = max_writes_request_bytes
+        self._transport = transport
+        self._async_transport = async_transport
         self._client = client
         self._owns_client = client is None
-        self._async_client = async_client
-        self._owns_async_client = async_client is None
-        self._async_client_loop: asyncio.AbstractEventLoop | None = None
+        self._user_async_client = async_client
+        # Owned async clients by loop id; an httpx.AsyncClient pool is bound to its loop.
+        self._async_clients: dict[
+            int, tuple[weakref.ref[asyncio.AbstractEventLoop], httpx.AsyncClient]
+        ] = {}
+        self._stale_async_clients: list[httpx.AsyncClient] = []
 
     @classmethod
     def from_env(
@@ -362,22 +420,24 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
 
     # Request building, shared by the sync and async paths.
 
-    def _thread_path(self, thread_id: str) -> str:
+    def _thread_path(self, thread_id: Any) -> str:
         segment = _segment(thread_id, "thread_id", MAX_THREAD_ID_LENGTH)
         return f"{self._space_path}/checkpoints/{segment}/"
 
-    def _checkpoint_path(self, thread_id: str, checkpoint_id: str) -> str:
+    def _checkpoint_path(self, thread_id: Any, checkpoint_id: Any) -> str:
         return f"{self._thread_path(thread_id)}{_checkpoint_segment(checkpoint_id)}/"
 
     def _get_request(self, config: RunnableConfig) -> _Request:
-        thread_id: str = config["configurable"]["thread_id"]
+        thread_id = _thread_id(config)
         checkpoint_ns = _namespace(config) or ""
-        checkpoint_id = get_checkpoint_id(config)
+        checkpoint_id = _config_checkpoint_id(config)
         if checkpoint_id:
             path = self._checkpoint_path(thread_id, checkpoint_id)
         else:
             path = f"{self._thread_path(thread_id)}latest/"
-        return _Request("GET", path, params={"checkpointNs": checkpoint_ns}, not_found_ok=True)
+        return _Request(
+            "GET", path, params={"checkpointNs": checkpoint_ns}, missing_checkpoint_ok=True
+        )
 
     def _put_request(
         self,
@@ -385,22 +445,23 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         checkpoint: Checkpoint,
         metadata: CheckpointMetadata,
     ) -> tuple[_Request, RunnableConfig]:
-        thread_id: str = config["configurable"]["thread_id"]
+        thread_id = _thread_id(config)
         checkpoint_ns = _namespace(config) or ""
+        checkpoint_id = str(checkpoint["id"])
         full_metadata = get_checkpoint_metadata(config, metadata)
         body = {
             "checkpointNs": checkpoint_ns,
-            "parentCheckpointId": config["configurable"].get("checkpoint_id"),
+            "parentCheckpointId": _config_checkpoint_id(config),
             "checkpoint": _encode_typed(self.serde.dumps_typed(checkpoint)),
             "metadata": _encode_typed(self.serde.dumps_typed(full_metadata)),
             "metadataJson": _json_metadata(full_metadata),
         }
-        request = _Request("PUT", self._checkpoint_path(thread_id, checkpoint["id"]), body=body)
+        request = _Request("PUT", self._checkpoint_path(thread_id, checkpoint_id), body=body)
         next_config: RunnableConfig = {
             "configurable": {
                 "thread_id": thread_id,
                 "checkpoint_ns": checkpoint_ns,
-                "checkpoint_id": checkpoint["id"],
+                "checkpoint_id": checkpoint_id,
             }
         }
         return request, next_config
@@ -411,10 +472,10 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         writes: Sequence[tuple[str, Any]],
         task_id: str,
         task_path: str,
-    ) -> list[_Request]:
-        thread_id: str = config["configurable"]["thread_id"]
+    ) -> _Request | None:
+        thread_id = _thread_id(config)
         checkpoint_ns = _namespace(config) or ""
-        checkpoint_id: str = config["configurable"]["checkpoint_id"]
+        checkpoint_id = _config_checkpoint_id(config)
         _check_length(task_id, "task_id", MAX_TASK_ID_LENGTH)
         _check_length(task_path, "task_path", MAX_TASK_PATH_LENGTH)
         path = f"{self._checkpoint_path(thread_id, checkpoint_id)}writes/"
@@ -430,20 +491,29 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
                 "channel": channel,
                 "value": _encode_typed(self.serde.dumps_typed(value)),
             }
-        # Deduped over the whole batch first, so no chunk repeats an idx.
-        return [
-            _Request(
-                "POST",
-                path,
-                body={
-                    "checkpointNs": checkpoint_ns,
-                    "taskId": task_id,
-                    "taskPath": task_path,
-                    "writes": chunk,
-                },
+        if not by_idx:
+            return None
+        if len(by_idx) > MAX_WRITES_PER_REQUEST:
+            msg = (
+                f"put_writes got {len(by_idx)} writes for task {task_id!r}; the Memory Service "
+                f"accepts at most {MAX_WRITES_PER_REQUEST} in one call. Nothing was sent."
             )
-            for chunk in _chunk_writes(list(by_idx.values()), self._max_writes_request_bytes)
-        ]
+            raise MemoryServiceCheckpointTooLargeError(msg)
+        body = {
+            "checkpointNs": checkpoint_ns,
+            "taskId": task_id,
+            "taskPath": task_path,
+            "writes": list(by_idx.values()),
+        }
+        size = len(json.dumps(body))
+        if size > self._max_writes_request_bytes:
+            msg = (
+                f"put_writes for task {task_id!r} encodes to {size} bytes, over "
+                f"max_writes_request_bytes ({self._max_writes_request_bytes}). Nothing was sent; "
+                "keep large data out of graph state."
+            )
+            raise MemoryServiceCheckpointTooLargeError(msg)
+        return _Request("POST", path, body=body)
 
     def _list_request(
         self,
@@ -462,7 +532,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
             params["metadata"] = json.dumps(server_filter, sort_keys=True)
         return _Request("GET", self._thread_path(thread_id), params=params)
 
-    def _delete_request(self, thread_id: str) -> _Request:
+    def _delete_request(self, thread_id: Any) -> _Request:
         return _Request("DELETE", self._thread_path(thread_id))
 
     # Response handling.
@@ -508,7 +578,7 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
 
     def _error(self, request: _Request, response: httpx.Response) -> MemoryServiceCheckpointError:
         detail = _error_detail(response)
-        if response.status_code == 404 and CHECKPOINT_NOT_FOUND_ERROR in response.text:
+        if response.status_code == 404 and _error_name(response) == CHECKPOINT_NOT_FOUND_ERROR:
             msg = (
                 f"Memory Service checkpoint request {request.method} {request.path} failed: the "
                 f"checkpoint does not exist ({CHECKPOINT_NOT_FOUND_ERROR}). Store it with put() "
@@ -531,7 +601,11 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         return MemoryServiceCheckpointError(msg, status_code=response.status_code, detail=detail)
 
     def _result(self, request: _Request, response: httpx.Response) -> dict[str, Any] | None:
-        if response.status_code == 404 and request.not_found_ok:
+        if (
+            request.missing_checkpoint_ok
+            and response.status_code == 404
+            and _error_name(response) == CHECKPOINT_NOT_FOUND_ERROR
+        ):
             return None
         if response.is_error:
             raise self._error(request, response)
@@ -539,98 +613,109 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
             return {}
         return response.json()
 
-    def _backoff(self, attempt: int, response: httpx.Response | None) -> float:
-        if response is not None and (retry_after := _retry_after_seconds(response)) is not None:
-            return min(retry_after, _MAX_BACKOFF_SECONDS)
-        delay = self._backoff_factor * (2**attempt)
-        return min(delay + random.uniform(0, delay / 2), _MAX_BACKOFF_SECONDS)
-
-    def _give_up(
-        self, request: _Request, response: httpx.Response | None, exc: Exception | None
+    def _transport_error(
+        self, request: _Request, exc: httpx.TransportError
     ) -> MemoryServiceCheckpointError:
-        if response is not None:
-            return self._error(request, response)
-        msg = (
-            f"Memory Service checkpoint request {request.method} {request.path} failed after "
-            f"{self._max_retries + 1} attempts: {exc!r}"
-        )
+        msg = f"Memory Service checkpoint request {request.method} {request.path} failed: {exc!r}"
         return MemoryServiceCheckpointError(msg)
 
     # Transport.
 
     def _sync_client(self) -> httpx.Client:
         if self._client is None:
-            self._client = httpx.Client(timeout=self._timeout)
+            base = self._transport or httpx.HTTPTransport()
+            self._client = httpx.Client(
+                timeout=self._timeout, transport=RetryTransport(transport=base, retry=self._retry)
+            )
         return self._client
 
     def _get_async_client(self) -> httpx.AsyncClient:
+        if self._user_async_client is not None:
+            return self._user_async_client
         loop = asyncio.get_running_loop()
-        if self._async_client is None or (
-            self._owns_async_client and self._async_client_loop is not loop
-        ):
-            # An httpx.AsyncClient pool is bound to the loop that opened it.
-            self._async_client = httpx.AsyncClient(timeout=self._timeout)
-            self._async_client_loop = loop
-        return self._async_client
+        for key, (ref, client) in list(self._async_clients.items()):
+            owner = ref()
+            if owner is None or owner.is_closed():
+                # Its loop is gone; closed later by aclose() or close().
+                self._stale_async_clients.append(client)
+                del self._async_clients[key]
+        entry = self._async_clients.get(id(loop))
+        if entry is not None and entry[0]() is loop:
+            return entry[1]
+        base = self._async_transport or httpx.AsyncHTTPTransport()
+        client = httpx.AsyncClient(
+            timeout=self._timeout, transport=RetryTransport(transport=base, retry=self._retry)
+        )
+        self._async_clients[id(loop)] = (weakref.ref(loop), client)
+        return client
 
     def _send(self, request: _Request) -> dict[str, Any] | None:
-        client = self._sync_client()
-        url = f"{self.base_url}/{request.path}"
-        for attempt in range(self._max_retries + 1):
-            response: httpx.Response | None = None
-            error: Exception | None = None
-            try:
-                response = client.request(
-                    request.method,
-                    url,
-                    params=request.params or None,
-                    json=request.body,
-                    headers=self._headers,
-                )
-            except _RETRY_EXCEPTIONS as exc:
-                error = exc
-            if response is not None and response.status_code not in _RETRY_STATUSES:
-                return self._result(request, response)
-            if attempt == self._max_retries:
-                raise self._give_up(request, response, error) from error
-            time.sleep(self._backoff(attempt, response))
-        raise AssertionError("unreachable")
+        try:
+            response = self._sync_client().request(
+                request.method,
+                f"{self.base_url}/{request.path}",
+                params=request.params or None,
+                json=request.body,
+                headers=self._headers,
+            )
+        except httpx.TransportError as exc:
+            raise self._transport_error(request, exc) from exc
+        return self._result(request, response)
 
     async def _asend(self, request: _Request) -> dict[str, Any] | None:
-        client = self._get_async_client()
-        url = f"{self.base_url}/{request.path}"
-        for attempt in range(self._max_retries + 1):
-            response: httpx.Response | None = None
-            error: Exception | None = None
+        try:
+            response = await self._get_async_client().request(
+                request.method,
+                f"{self.base_url}/{request.path}",
+                params=request.params or None,
+                json=request.body,
+                headers=self._headers,
+            )
+        except httpx.TransportError as exc:
+            raise self._transport_error(request, exc) from exc
+        return self._result(request, response)
+
+    def _owned_async_clients(self) -> list[httpx.AsyncClient]:
+        clients = [client for _, client in self._async_clients.values()]
+        clients += self._stale_async_clients
+        self._async_clients.clear()
+        self._stale_async_clients = []
+        return clients
+
+    async def _close_async_clients(self, clients: list[httpx.AsyncClient]) -> None:
+        for client in clients:
             try:
-                response = await client.request(
-                    request.method,
-                    url,
-                    params=request.params or None,
-                    json=request.body,
-                    headers=self._headers,
-                )
-            except _RETRY_EXCEPTIONS as exc:
-                error = exc
-            if response is not None and response.status_code not in _RETRY_STATUSES:
-                return self._result(request, response)
-            if attempt == self._max_retries:
-                raise self._give_up(request, response, error) from error
-            await asyncio.sleep(self._backoff(attempt, response))
-        raise AssertionError("unreachable")
+                await client.aclose()
+            except Exception:
+                # A client whose loop has already closed cannot always shut its sockets cleanly.
+                logger.debug("Could not close a Memory Service async client", exc_info=True)
 
     def close(self) -> None:
-        """Close the sync HTTP client if the saver created it."""
+        """Close every HTTP client the saver created.
+
+        Async clients are closed too when no event loop is running; inside a running loop use
+        :meth:`aclose`.
+
+        :raises RuntimeError: if async clients are open and an event loop is running.
+        """
         if self._owns_client and self._client is not None:
             self._client.close()
             self._client = None
+        if not self._async_clients and not self._stale_async_clients:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self._close_async_clients(self._owned_async_clients()))
+            return
+        raise RuntimeError("MemoryServiceSaver.close() called in a running loop; use aclose().")
 
     async def aclose(self) -> None:
-        """Close the async HTTP client if the saver created it."""
-        if self._owns_async_client and self._async_client is not None:
-            await self._async_client.aclose()
-            self._async_client = None
-            self._async_client_loop = None
+        """Close every HTTP client the saver created, sync and async."""
+        if self._owns_client and self._client is not None:
+            self._client.close()
+            self._client = None
+        await self._close_async_clients(self._owned_async_clients())
 
     # BaseCheckpointSaver API.
 
@@ -638,13 +723,13 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         data = self._send(self._get_request(config))
         if data is None:
             return None
-        return self._tuple_from_response(data, config if get_checkpoint_id(config) else None)
+        return self._tuple_from_response(data, config if _config_checkpoint_id(config) else None)
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         data = await self._asend(self._get_request(config))
         if data is None:
             return None
-        return self._tuple_from_response(data, config if get_checkpoint_id(config) else None)
+        return self._tuple_from_response(data, config if _config_checkpoint_id(config) else None)
 
     def put(
         self,
@@ -675,7 +760,8 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        for request in self._put_writes_request(config, writes, task_id, task_path):
+        request = self._put_writes_request(config, writes, task_id, task_path)
+        if request is not None:
             self._send(request)
 
     async def aput_writes(
@@ -685,13 +771,21 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        for request in self._put_writes_request(config, writes, task_id, task_path):
+        request = self._put_writes_request(config, writes, task_id, task_path)
+        if request is not None:
             await self._asend(request)
 
     def delete_thread(self, thread_id: str) -> None:
+        """Delete every checkpoint and write of ``thread_id``.
+
+        Deleting a thread that has no checkpoints succeeds (the service answers 204). A 404
+        means the memory space is missing or not visible to the token, and raises
+        :class:`MemoryServiceCheckpointError`.
+        """
         self._send(self._delete_request(thread_id))
 
     async def adelete_thread(self, thread_id: str) -> None:
+        """Async version of :meth:`delete_thread`."""
         await self._asend(self._delete_request(thread_id))
 
     def list(
@@ -705,13 +799,14 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         plan = _ListPlan.build(config, filter, before, limit)
         if plan.exhausted:
             return
+        if plan.checkpoint_id:
+            data = self._send(self._get_request(plan.config))
+            if data is not None and plan.accept_single(tup := self._tuple_from_response(data)):
+                yield tup
+            return
         cursor = plan.before_id
         while True:
-            page_size = plan.page_size()
-            request = self._list_request(
-                plan.thread_id, plan.checkpoint_ns, cursor, page_size, plan.server_filter
-            )
-            page = self._send(request) or {}
+            page = self._send(plan.page_request(self, cursor)) or {}
             for item in page.get("items") or []:
                 tup = self._tuple_from_response(item)
                 if plan.accept(tup):
@@ -734,13 +829,14 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         plan = _ListPlan.build(config, filter, before, limit)
         if plan.exhausted:
             return
+        if plan.checkpoint_id:
+            data = await self._asend(self._get_request(plan.config))
+            if data is not None and plan.accept_single(tup := self._tuple_from_response(data)):
+                yield tup
+            return
         cursor = plan.before_id
         while True:
-            page_size = plan.page_size()
-            request = self._list_request(
-                plan.thread_id, plan.checkpoint_ns, cursor, page_size, plan.server_filter
-            )
-            page = await self._asend(request) or {}
+            page = await self._asend(plan.page_request(self, cursor)) or {}
             for item in page.get("items") or []:
                 tup = self._tuple_from_response(item)
                 if plan.accept(tup):
@@ -757,24 +853,20 @@ class MemoryServiceSaver(BaseCheckpointSaver[str]):
         current: str | int | float | None,
         channel: ChannelProtocol[Any, Any, Any] | None,
     ) -> str:
-        if current is None:
-            current_v = 0
-        elif isinstance(current, (int, float)):
-            current_v = int(current)
-        else:
-            current_v = int(str(current).split(".")[0])
-        return f"{current_v + 1:032}.{random.randrange(10**16):016d}"
+        return next_channel_version(current)
 
 
 @dataclass
 class _ListPlan:
     """Client-side state for one ``list`` call: scope, paging and the filters the server skips."""
 
+    config: RunnableConfig
     thread_id: str
     checkpoint_ns: str | None
     checkpoint_id: str | None
     before_id: str | None
     remaining: int | None
+    filter: dict[str, Any]
     client_filter: dict[str, Any]
     server_filter: dict[str, Any]
 
@@ -786,21 +878,24 @@ class _ListPlan:
         before: RunnableConfig | None,
         limit: int | None,
     ) -> _ListPlan:
-        if not config or not config.get("configurable", {}).get("thread_id"):
+        configurable = (config or {}).get("configurable") or {}
+        if config is None or configurable.get("thread_id") in (None, ""):
             msg = (
                 "MemoryServiceSaver.list needs config['configurable']['thread_id']; the Memory "
                 "Service lists checkpoints one thread at a time."
             )
             raise ValueError(msg)
-        query = filter or {}
-        # JSON values go to the server (containment); others cannot be sent, so the client compares.
-        server_filter = {k: v for k, v in query.items() if _is_json_value(v)}
+        query = dict(filter or {})
+        # Top-level JSON scalars go to the server; objects, lists and non-JSON values stay local.
+        server_filter = {k: v for k, v in query.items() if _is_scalar_json(v)}
         return cls(
-            thread_id=config["configurable"]["thread_id"],
+            config=config,
+            thread_id=_thread_id(config),
             checkpoint_ns=_namespace(config, None),
-            checkpoint_id=get_checkpoint_id(config),
-            before_id=get_checkpoint_id(before) if before else None,
+            checkpoint_id=_config_checkpoint_id(config),
+            before_id=_config_checkpoint_id(before) if before else None,
             remaining=limit,
+            filter=query,
             client_filter={k: v for k, v in query.items() if k not in server_filter},
             server_filter=server_filter,
         )
@@ -809,15 +904,23 @@ class _ListPlan:
     def exhausted(self) -> bool:
         return self.remaining is not None and self.remaining <= 0
 
-    def page_size(self) -> int:
-        if self.remaining is None or self.checkpoint_id or self.client_filter:
-            return MAX_PAGE_SIZE
-        return min(self.remaining, MAX_PAGE_SIZE)
+    def page_request(self, saver: MemoryServiceSaver, cursor: str | None) -> _Request:
+        if self.remaining is None or self.client_filter:
+            page_size = MAX_PAGE_SIZE
+        else:
+            page_size = min(self.remaining, MAX_PAGE_SIZE)
+        return saver._list_request(
+            self.thread_id, self.checkpoint_ns, cursor, page_size, self.server_filter
+        )
+
+    def accept_single(self, tup: CheckpointTuple) -> bool:
+        cid = str(tup.config["configurable"]["checkpoint_id"])
+        if self.before_id and cid >= self.before_id:
+            return False
+        return _matches_filter(tup.metadata, self.filter)
 
     def accept(self, tup: CheckpointTuple) -> bool:
         cid = tup.config["configurable"]["checkpoint_id"]
-        if self.checkpoint_id and cid != self.checkpoint_id:
-            return False
         if self.before_id and cid >= self.before_id:
             return False
         if not _matches_filter(tup.metadata, self.client_filter):

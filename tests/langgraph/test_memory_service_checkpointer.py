@@ -19,6 +19,13 @@ import asyncio
 import base64
 import json
 import re
+import time
+import uuid
+import warnings
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from email.utils import format_datetime
 from typing import Any
 
 import httpx
@@ -56,18 +63,19 @@ def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     async def _asleep(delay: float) -> None:
         recorded.append(delay)
 
-    monkeypatch.setattr(msc.time, "sleep", recorded.append)
-    monkeypatch.setattr(msc.asyncio, "sleep", _asleep)
+    monkeypatch.setattr(time, "sleep", recorded.append)
+    monkeypatch.setattr(asyncio, "sleep", _asleep)
     return recorded
 
 
 def _saver(fake: FakeMemoryService, **kwargs: Any) -> MemoryServiceSaver:
+    # Saver-owned clients over the fake, so the saver's retry layer is in the path.
     return MemoryServiceSaver(
         endpoint=BASE_URL,
         api_token=kwargs.pop("api_token", TOKEN),
         memory_space_id=kwargs.pop("memory_space_id", SPACE_ID),
-        client=fake.client(),
-        async_client=fake.async_client(),
+        transport=fake.transport(),
+        async_transport=fake.transport(),
         **kwargs,
     )
 
@@ -371,22 +379,6 @@ async def test_transient_failures_are_retried_async(
     assert len(sleeps) == 2
 
 
-def test_backoff_grows_and_honours_retry_after(
-    fake: FakeMemoryService, sleeps: list[float]
-) -> None:
-    # GIVEN a saver with a 1 second backoff and failures, one of which names a Retry-After
-    saver = _saver(fake, backoff_factor=1.0, max_retries=3)
-    fake.injected.extend([_status(503), _status(503), _status(429, {"Retry-After": "7"})])
-
-    # WHEN a checkpoint is stored
-    _put(saver, _cfg("t1"))
-
-    # THEN backoff doubles with jitter and Retry-After wins when present
-    assert 1.0 <= sleeps[0] <= 1.5
-    assert 2.0 <= sleeps[1] <= 3.0
-    assert sleeps[2] == 7.0
-
-
 def test_retries_exhausted_on_status_raise_last_status(
     fake: FakeMemoryService, sleeps: list[float]
 ) -> None:
@@ -401,23 +393,6 @@ def test_retries_exhausted_on_status_raise_last_status(
     # THEN it gives up after max_retries + 1 attempts with the last status
     assert info.value.status_code == 503
     assert len(fake.requests) == 3
-
-
-async def test_retries_exhausted_on_timeout_raise_without_status(
-    fake: FakeMemoryService, sleeps: list[float]
-) -> None:
-    # GIVEN a server that always times out
-    saver = _saver(fake, max_retries=1)
-    fake.injected.extend([_raise(httpx.ReadTimeout("slow"))] * 2)
-
-    # WHEN a thread is deleted asynchronously
-    with pytest.raises(MemoryServiceCheckpointError) as info:
-        await saver.adelete_thread("t1")
-
-    # THEN the error has no status, says how many attempts ran, and keeps the cause
-    assert info.value.status_code is None
-    assert "2 attempts" in str(info.value)
-    assert isinstance(info.value.__cause__, httpx.ReadTimeout)
 
 
 def test_from_env_reads_documented_variables(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -455,6 +430,11 @@ def test_from_env_names_every_missing_variable(monkeypatch: pytest.MonkeyPatch) 
         {"memory_space_id": ""},
         {"max_retries": -1},
         {"max_writes_request_bytes": 0},
+        {"client": httpx.Client(), "transport": httpx.MockTransport(lambda r: httpx.Response(200))},
+        {
+            "async_client": httpx.AsyncClient(),
+            "async_transport": httpx.MockTransport(lambda r: httpx.Response(200)),
+        },
     ],
 )
 def test_constructor_rejects_invalid_arguments(kwargs: dict[str, Any]) -> None:
@@ -489,73 +469,6 @@ def test_get_next_version_increases(fake: FakeMemoryService) -> None:
     assert v1 < v2
     assert v2.startswith(f"{2:032}.")
     assert v3.startswith(f"{8:032}.")
-
-
-def test_saver_owned_clients_are_created_lazily_and_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    # GIVEN a saver without injected clients, routed to the fake through a patched transport
-    fake = FakeMemoryService()
-    real_client = httpx.Client
-    real_async_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        msc.httpx, "Client", lambda **kw: real_client(transport=fake.transport(), **kw)
-    )
-    monkeypatch.setattr(
-        msc.httpx, "AsyncClient", lambda **kw: real_async_client(transport=fake.transport(), **kw)
-    )
-    saver = MemoryServiceSaver(endpoint=BASE_URL, api_token=TOKEN, memory_space_id=SPACE_ID)
-
-    async def _async_roundtrip() -> None:
-        assert await saver.aget_tuple(_cfg("t1")) is not None
-        await saver.aclose()
-
-    # WHEN it is used sync, then async on two separate event loops, and closed
-    _put(saver, _cfg("t1"))
-    saver.close()
-    asyncio.run(_async_roundtrip())
-    asyncio.run(_async_roundtrip())
-
-    # THEN every call reached the fake and closing leaves no client behind
-    assert len(fake.requests) == 3
-    assert saver._client is None and saver._async_client is None
-
-
-def test_put_writes_splits_large_batches_in_order(fake: FakeMemoryService) -> None:
-    # GIVEN a stored checkpoint and a batch larger than one request may carry
-    saver = _saver(fake)
-    out = _put(saver, _cfg("t1"))
-    n = msc.MAX_WRITES_PER_REQUEST * 2 + 5
-    writes = [(f"c{i}", i) for i in range(n)] + [("__interrupt__", "a"), ("__interrupt__", "b")]
-
-    # WHEN the batch is written
-    saver.put_writes(out, writes, "task")
-
-    # THEN it goes in capped, ordered chunks with each idx sent exactly once
-    posts = [_body(r) for r in fake.requests if r.method == "POST"]
-    sizes = [len(b["writes"]) for b in posts]
-    sent = [w["idx"] for b in posts for w in b["writes"]]
-    assert sizes == [msc.MAX_WRITES_PER_REQUEST, msc.MAX_WRITES_PER_REQUEST, 6]
-    assert sent == [*range(n), WRITES_IDX_MAP["__interrupt__"]]
-    tup = saver.get_tuple(out)
-    assert tup is not None and tup.pending_writes is not None
-    assert len(tup.pending_writes) == n + 1
-    assert ("task", "__interrupt__", "b") in tup.pending_writes
-
-
-async def test_aput_writes_splits_large_batches(fake: FakeMemoryService) -> None:
-    # GIVEN a stored checkpoint
-    saver = _saver(fake)
-    out = _put(saver, _cfg("t1"))
-
-    # WHEN one more write than a request may carry is written asynchronously
-    await saver.aput_writes(out, [("c", i) for i in range(msc.MAX_WRITES_PER_REQUEST + 1)], "t")
-
-    # THEN two requests are sent and every write is stored
-    assert [len(_body(r)["writes"]) for r in fake.requests if r.method == "POST"] == [
-        msc.MAX_WRITES_PER_REQUEST,
-        1,
-    ]
-    tup = await saver.aget_tuple(out)
-    assert tup is not None and len(tup.pending_writes or []) == msc.MAX_WRITES_PER_REQUEST + 1
 
 
 def test_fake_service_rejects_oversized_or_duplicate_write_requests(
@@ -668,32 +581,6 @@ def test_ids_at_the_length_bounds_are_accepted(fake: FakeMemoryService) -> None:
     # THEN the fake, which enforces the same bounds, accepts them
     tup = saver.get_tuple(out)
     assert tup is not None and len(tup.pending_writes or []) == 1
-
-
-def test_list_filter_uses_containment(fake: FakeMemoryService) -> None:
-    # GIVEN two checkpoints with nested metadata
-    saver = _saver(fake)
-    first = saver.put(_cfg("t1"), empty_checkpoint(), {"step": 0, "parents": {"": "root"}}, {})
-    second_meta = {"step": 1, "parents": {"": "root", "sub": "c"}, "tags": ["a", "b"]}
-    second = saver.put(first, empty_checkpoint(), second_meta, {})
-    first_id = first["configurable"]["checkpoint_id"]
-    second_id = second["configurable"]["checkpoint_id"]
-
-    def _ids(query: dict[str, Any]) -> list[str]:
-        tuples = saver.list(_cfg("t1"), filter=query)
-        return [t.config["configurable"]["checkpoint_id"] for t in tuples]
-
-    # WHEN filtering on part of a nested object, part of a list, and a boolean against a number
-    shared_parent = _ids({"parents": {"": "root"}})
-    sub_parent = _ids({"parents": {"sub": "c"}})
-    by_tag = _ids({"tags": ["b"]})
-    bool_vs_int = _ids({"step": True})
-
-    # THEN nested values match by containment and JSON types stay distinct
-    assert shared_parent == [second_id, first_id]
-    assert sub_parent == [second_id]
-    assert by_tag == [second_id]
-    assert bool_vs_int == []
 
 
 def test_list_with_server_side_filter_only_requests_limit_rows(fake: FakeMemoryService) -> None:
@@ -843,40 +730,6 @@ async def test_list_keeps_paging_through_short_pages(fake: FakeMemoryService, mo
     assert len(fake.requests) == 6 + 4
 
 
-def test_put_writes_splits_by_encoded_size(fake: FakeMemoryService) -> None:
-    # GIVEN a saver with a small byte budget and writes of about 1 KiB each
-    budget = 4096
-    saver = _saver(fake, max_writes_request_bytes=budget)
-    out = _put(saver, _cfg("t1"))
-    fake.requests.clear()
-    writes = [(f"c{i}", "x" * 1000) for i in range(10)]
-
-    # WHEN they are written
-    saver.put_writes(out, writes, "task")
-
-    # THEN each request stays within the budget, order is kept and every write is stored
-    bodies = [_body(r) for r in fake.requests]
-    assert len(bodies) > 1
-    assert all(sum(len(json.dumps(w)) for w in b["writes"]) <= budget for b in bodies)
-    assert [w["idx"] for b in bodies for w in b["writes"]] == list(range(10))
-    tup = saver.get_tuple(out)
-    assert tup is not None and len(tup.pending_writes or []) == 10
-
-
-def test_default_write_budget_stays_under_service_request_cap(fake: FakeMemoryService) -> None:
-    # GIVEN a service request cap and a saver budget below it
-    fake.max_request_bytes = 64 * 1024
-    saver = _saver(fake, max_writes_request_bytes=32 * 1024)
-    out = _put(saver, _cfg("t1"))
-
-    # WHEN a batch far larger than the cap is written
-    saver.put_writes(out, [(f"c{i}", "y" * 1024) for i in range(200)], "task")
-
-    # THEN no request was rejected and every write is stored
-    tup = saver.get_tuple(out)
-    assert tup is not None and len(tup.pending_writes or []) == 200
-
-
 def test_request_over_service_cap_raises_too_large(
     fake: FakeMemoryService, sleeps: list[float]
 ) -> None:
@@ -952,3 +805,318 @@ def test_payload_data_is_standard_padded_base64(fake: FakeMemoryService) -> None
         assert len(data) % 4 == 0
         assert "\n" not in data
         assert base64.b64encode(base64.b64decode(data, validate=True)).decode() == data
+
+
+def test_ids_may_be_ints_or_uuids(fake: FakeMemoryService) -> None:
+    # GIVEN thread ids that are not strings, as InMemorySaver accepts
+    saver = _saver(fake)
+    thread_uuid = uuid.uuid4()
+
+    # WHEN storing, reading, listing and deleting with them
+    out_int = _put(saver, {"configurable": {"thread_id": 42, "checkpoint_ns": ""}})
+    out_uuid = _put(saver, {"configurable": {"thread_id": thread_uuid}})
+    listed = list(saver.list({"configurable": {"thread_id": 42}}))
+    saver.delete_thread(thread_uuid)  # type: ignore[arg-type]
+
+    # THEN they are sent as their string form
+    assert out_int["configurable"]["thread_id"] == "42"
+    assert fake.requests[0].url.path.endswith(
+        f"/checkpoints/42/{out_int['configurable']['checkpoint_id']}/"
+    )
+    assert out_uuid["configurable"]["thread_id"] == str(thread_uuid)
+    assert len(listed) == 1
+    assert saver.get_tuple({"configurable": {"thread_id": 42}}) is not None
+    assert saver.get_tuple({"configurable": {"thread_id": thread_uuid}}) is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_put_writes_over_count_limit_sends_nothing(
+    fake: FakeMemoryService, mode: str
+) -> None:
+    # GIVEN a stored checkpoint and one write more than a call may carry
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+    fake.requests.clear()
+    writes = [("c", i) for i in range(msc.MAX_WRITES_PER_REQUEST + 1)]
+
+    # WHEN the call is made, THEN it fails before sending, so no partial batch is stored
+    with pytest.raises(MemoryServiceCheckpointTooLargeError, match="at most 1000") as info:
+        if mode == "async":
+            await saver.aput_writes(out, writes, "t")
+        else:
+            saver.put_writes(out, writes, "t")
+    assert info.value.status_code is None
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_put_writes_over_byte_budget_sends_nothing(
+    fake: FakeMemoryService, mode: str
+) -> None:
+    # GIVEN a saver with a small request budget
+    saver = _saver(fake, max_writes_request_bytes=2048)
+    out = _put(saver, _cfg("t1"))
+    fake.requests.clear()
+    writes = [(f"c{i}", "x" * 500) for i in range(10)]
+
+    # WHEN the encoded call exceeds it, THEN it fails before sending
+    with pytest.raises(MemoryServiceCheckpointTooLargeError, match="max_writes_request_bytes"):
+        if mode == "async":
+            await saver.aput_writes(out, writes, "t")
+        else:
+            saver.put_writes(out, writes, "t")
+    assert fake.requests == []
+
+
+def test_put_writes_at_count_limit_is_one_request(fake: FakeMemoryService) -> None:
+    # GIVEN a stored checkpoint
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"))
+    fake.requests.clear()
+
+    # WHEN exactly the maximum number of writes is sent
+    saver.put_writes(out, [("c", i) for i in range(msc.MAX_WRITES_PER_REQUEST)], "t")
+
+    # THEN they go in one request and are all stored
+    assert len(fake.requests) == 1
+    tup = saver.get_tuple(out)
+    assert tup is not None and len(tup.pending_writes or []) == msc.MAX_WRITES_PER_REQUEST
+
+
+def test_backoff_grows_and_honours_retry_after(
+    fake: FakeMemoryService, sleeps: list[float]
+) -> None:
+    # GIVEN a 1 second backoff, two 503s, then a 429 with Retry-After in seconds
+    saver = _saver(fake, backoff_factor=1.0, max_retries=3)
+    fake.injected.extend([_status(503), _status(503), _status(429, {"Retry-After": "7"})])
+
+    # WHEN a checkpoint is stored
+    _put(saver, _cfg("t1"))
+
+    # THEN backoff doubles with jitter and Retry-After wins when present
+    assert 1.0 <= sleeps[0] <= 2.0
+    assert 2.0 <= sleeps[1] <= 4.0
+    assert sleeps[2] == 7.0
+
+
+def test_retry_after_http_date_is_honoured(fake: FakeMemoryService, sleeps: list[float]) -> None:
+    # GIVEN a 503 whose Retry-After is an HTTP date about 20 seconds ahead
+    saver = _saver(fake)
+    when = format_datetime(datetime.now(UTC) + timedelta(seconds=20), usegmt=True)
+    fake.injected.append(_status(503, {"Retry-After": when}))
+
+    # WHEN a checkpoint is stored
+    _put(saver, _cfg("t1"))
+
+    # THEN the wait follows the date
+    assert len(sleeps) == 1 and 15.0 <= sleeps[0] <= 20.0
+
+
+async def test_retries_exhausted_on_timeout_raise_without_status(
+    fake: FakeMemoryService, sleeps: list[float]
+) -> None:
+    # GIVEN a server that always times out
+    saver = _saver(fake, max_retries=1)
+    fake.injected.extend([_raise(httpx.ReadTimeout("slow"))] * 2)
+
+    # WHEN a thread is deleted asynchronously
+    with pytest.raises(MemoryServiceCheckpointError) as info:
+        await saver.adelete_thread("t1")
+
+    # THEN both attempts ran and the error has no status and keeps the cause
+    assert len(fake.requests) == 2
+    assert info.value.status_code is None
+    assert isinstance(info.value.__cause__, httpx.ReadTimeout)
+
+
+def test_user_supplied_client_is_not_retried(fake: FakeMemoryService, sleeps: list[float]) -> None:
+    # GIVEN a saver using the caller's own client
+    saver = MemoryServiceSaver(
+        endpoint=BASE_URL, api_token=TOKEN, memory_space_id=SPACE_ID, client=fake.client()
+    )
+    fake.injected.append(_status(503))
+
+    # WHEN the service answers 503
+    with pytest.raises(MemoryServiceCheckpointError) as info:
+        _put(saver, _cfg("t1"))
+
+    # THEN the error surfaces after one attempt, as documented
+    assert info.value.status_code == 503
+    assert len(fake.requests) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_get_tuple_raises_on_404_that_is_not_checkpoint_not_found(
+    fake: FakeMemoryService, mode: str
+) -> None:
+    # GIVEN savers pointed at a wrong base path and at a missing memory space
+    wrong_path = _saver(fake, base_path="memory-v0")
+    missing_space = _saver(fake, memory_space_id="other")
+
+    # WHEN reading, THEN each 404 raises instead of looking like an empty thread
+    for saver in (wrong_path, missing_space):
+        with pytest.raises(MemoryServiceCheckpointError) as info:
+            if mode == "async":
+                await saver.aget_tuple(_cfg("t1"))
+            else:
+                saver.get_tuple(_cfg("t1"))
+        assert info.value.status_code == 404
+        assert not isinstance(info.value, MemoryServiceCheckpointNotFoundError)
+
+
+def test_delete_thread_without_checkpoints_succeeds(fake: FakeMemoryService) -> None:
+    # GIVEN a saver and a thread that was never written
+    saver = _saver(fake)
+
+    # WHEN it is deleted, THEN the 204 is success
+    saver.delete_thread("never-written")
+    assert fake.requests[-1].method == "DELETE"
+
+
+def test_metadata_json_drops_only_non_json_leaves(fake: FakeMemoryService) -> None:
+    # GIVEN metadata with non-JSON values nested inside JSON objects and lists
+    saver = _saver(fake)
+    meta = {
+        "step": 1,
+        "info": {"keep": "yes", "id": uuid.uuid4(), "nan": float("nan"), "deep": {"n": 2}},
+        "tags": ["a", uuid.uuid4(), 3],
+        "blob": b"\x00",
+    }
+
+    # WHEN it is stored
+    saver.put(_cfg("t1"), empty_checkpoint(), meta, {})
+
+    # THEN only the non-JSON leaves are removed and their parents are kept
+    assert _body(fake.requests[-1])["metadataJson"] == {
+        "step": 1,
+        "info": {"keep": "yes", "deep": {"n": 2}},
+        "tags": ["a", 3],
+    }
+
+
+def test_list_sends_only_scalar_filters_and_compares_the_rest_locally(
+    fake: FakeMemoryService,
+) -> None:
+    # GIVEN two checkpoints with nested metadata, one holding a value that is not JSON
+    saver = _saver(fake)
+    marker = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    first = saver.put(_cfg("t1"), empty_checkpoint(), {"step": 0, "parents": {"": "root"}}, {})
+    second_meta = {"step": 1, "parents": {"": "root", "sub": "c"}, "tags": ["a", "b"], "m": marker}
+    second = saver.put(first, empty_checkpoint(), second_meta, {})
+    first_id, second_id = (
+        first["configurable"]["checkpoint_id"],
+        second["configurable"]["checkpoint_id"],
+    )
+    fake.requests.clear()
+
+    def _ids(query: dict[str, Any]) -> list[str]:
+        return [
+            t.config["configurable"]["checkpoint_id"] for t in saver.list(_cfg("t1"), filter=query)
+        ]
+
+    # WHEN filtering by an object, a list, a non-JSON value and a scalar
+    by_object = _ids({"parents": {"": "root"}})
+    by_object_request = fake.requests[-1]
+    by_list = _ids({"tags": ["a", "b"]})
+    by_marker = _ids({"m": marker, "step": 1})
+    marker_request = fake.requests[-1]
+
+    # THEN objects and lists match by equality on the client, and only scalars reach the server
+    assert by_object == [first_id]
+    assert "metadata" not in by_object_request.url.params
+    assert by_list == [second_id]
+    assert by_marker == [second_id]
+    assert json.loads(marker_request.url.params["metadata"]) == {"step": 1}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_list_with_checkpoint_id_reads_only_that_checkpoint(
+    fake: FakeMemoryService, mode: str
+) -> None:
+    # GIVEN three checkpoints
+    saver = _saver(fake)
+    config = _cfg("t1")
+    ids = []
+    for step in range(3):
+        config = _put(saver, config, step)
+        ids.append(config["configurable"]["checkpoint_id"])
+    fake.requests.clear()
+
+    async def _list(cfg: RunnableConfig, **kwargs: Any) -> list[str]:
+        if mode == "async":
+            tuples = [t async for t in saver.alist(cfg, **kwargs)]
+        else:
+            tuples = list(saver.list(cfg, **kwargs))
+        return [t.config["configurable"]["checkpoint_id"] for t in tuples]
+
+    # WHEN listing one id plainly, with a matching and a failing filter, and before itself
+    plain = await _list(_cfg("t1", checkpoint_id=ids[1]))
+    matching = await _list(_cfg("t1", checkpoint_id=ids[1]), filter={"step": 1})
+    failing = await _list(_cfg("t1", checkpoint_id=ids[1]), filter={"step": 2})
+    not_before = await _list(
+        _cfg("t1", checkpoint_id=ids[1]), before=_cfg("t1", checkpoint_id=ids[1])
+    )
+    missing = await _list(_cfg("t1", checkpoint_id="1ef00000-0000-6000-8000-000000000000"))
+
+    # THEN each call is one GET of that checkpoint, yielding it only when it qualifies
+    assert plain == [ids[1]] and matching == [ids[1]]
+    assert failing == [] and not_before == [] and missing == []
+    assert len(fake.requests) == 5
+    assert all(r.url.path.endswith("/") and "limit" not in r.url.params for r in fake.requests)
+
+
+def test_async_clients_are_kept_per_loop_and_all_closed(fake: FakeMemoryService) -> None:
+    # GIVEN a saver used from two event loops, one after the other
+    saver = _saver(fake)
+    seen: list[httpx.AsyncClient] = []
+
+    async def _use() -> None:
+        assert await saver.aget_tuple(_cfg("t1")) is None
+        seen.append(saver._get_async_client())
+
+    asyncio.run(_use())
+    asyncio.run(_use())
+
+    # WHEN the saver is closed outside any loop
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        saver.close()
+
+    # THEN each loop had its own client and every one of them is closed
+    assert len(seen) == 2 and seen[0] is not seen[1]
+    assert all(client.is_closed for client in seen)
+
+
+def test_aclose_closes_clients_from_finished_loops(fake: FakeMemoryService) -> None:
+    # GIVEN a saver whose first loop has finished
+    saver = _saver(fake)
+    clients: list[httpx.AsyncClient] = []
+
+    async def _use() -> None:
+        await saver.aget_tuple(_cfg("t1"))
+        clients.append(saver._get_async_client())
+
+    asyncio.run(_use())
+
+    async def _use_then_aclose() -> None:
+        await _use()
+        await saver.aclose()
+
+    # WHEN a second loop uses it and calls aclose
+    asyncio.run(_use_then_aclose())
+
+    # THEN the clients of both loops are closed
+    assert len(clients) == 2
+    assert all(client.is_closed for client in clients)
+
+
+async def test_close_inside_running_loop_points_to_aclose(fake: FakeMemoryService) -> None:
+    # GIVEN a saver with an open async client
+    saver = _saver(fake)
+    await saver.aget_tuple(_cfg("t1"))
+
+    # WHEN close() is called inside the loop, THEN it asks for aclose()
+    with pytest.raises(RuntimeError, match="aclose"):
+        saver.close()
+    await saver.aclose()
