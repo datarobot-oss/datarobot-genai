@@ -4,21 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 0.34.4 - 2026-12-05
-- `langgraph`: Add `MemoryServiceSaver`, a LangGraph checkpointer that stores checkpoints and
-  pending writes in a DataRobot Memory Service memory space, so interrupted runs resume after a
-  restart or on another replica. Pass `checkpointer=MemoryServiceSaver.from_env()` in place of
-  `InMemorySaver()`. `from_env()` reads `DATAROBOT_ENDPOINT`, `DATAROBOT_API_TOKEN` and
-  `AGENT_MEMORY_SPACE_ID`. It needs a Memory Service that serves the checkpoint API.
-- `langgraph`: The saver checks IDs before sending: `thread_id` and `checkpoint_id`
-  cannot contain `/`, `checkpoint_id` cannot be `latest`, and the service's length limits apply.
-  It sends each `put_writes()` call as one request and raises
-  `MemoryServiceCheckpointTooLargeError` before sending a call over 1000 writes or
-  `max_writes_request_bytes` (8 MiB by default). It also raises that error when the service
-  rejects a payload or request over its size limits, and raises
-  `MemoryServiceCheckpointNotFoundError` for writes to a checkpoint the service does not have.
-- `langgraph`: `DataRobotFileSystemCheckpointSaver` and `MemoryServiceSaver` share one channel
-  version helper. Versions are numbered as before.
+## 0.34.4 - 2026-12-07
+- `langgraph`: Add `MemorySessionsCheckpointSaver`, a LangGraph checkpointer that stores
+  checkpoints, channel values and pending writes in DataRobot memory sessions, so interrupted
+  runs resume after a restart or on another replica. Pass
+  `checkpointer=MemorySessionsCheckpointSaver.from_env()` in place of `InMemorySaver()`.
+  `from_env()` reads `DATAROBOT_ENDPOINT`, `DATAROBOT_API_TOKEN` and `AGENT_MEMORY_SPACE_ID`. It
+  uses the existing memory sessions API: one session per thread, holding an append-only log of
+  events. A `put()` or `put_writes()` call that fails partway raises, and readers ignore its
+  partial events.
+- `langgraph`: `DataRobotFileSystemCheckpointSaver` and `MemorySessionsCheckpointSaver` share one
+  channel version helper. Versions are numbered as before.
 - `langgraph`: The `langgraph` extra now lists `httpx` directly. It was already installed through
   `httpx-retries`.
 

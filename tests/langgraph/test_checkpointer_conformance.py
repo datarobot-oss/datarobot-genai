@@ -18,6 +18,7 @@ from __future__ import annotations
 import itertools
 import operator
 import uuid
+from collections.abc import Callable
 from collections.abc import Sequence
 from typing import Annotated
 from typing import Any
@@ -36,19 +37,24 @@ from langgraph.types import Command
 from langgraph.types import interrupt
 
 from datarobot_genai.langgraph.dr_fs_checkpointer import DataRobotFileSystemCheckpointSaver
-from datarobot_genai.langgraph.memory_service_checkpointer import MemoryServiceSaver
-from tests.langgraph.fake_memory_service import BASE_URL
-from tests.langgraph.fake_memory_service import SPACE_ID
-from tests.langgraph.fake_memory_service import TOKEN
-from tests.langgraph.fake_memory_service import FakeMemoryService
+from datarobot_genai.langgraph.memory_sessions_checkpointer import MemorySessionsCheckpointSaver
+from tests.langgraph.fake_memory_sessions import BASE_URL
+from tests.langgraph.fake_memory_sessions import SPACE_ID
+from tests.langgraph.fake_memory_sessions import TOKEN
+from tests.langgraph.fake_memory_sessions import FakeMemorySessions
 
 
 class Ops:
     """Calls the sync or async saver API behind one awaitable interface."""
 
-    def __init__(self, saver: BaseCheckpointSaver, mode: str) -> None:
-        self.saver = saver
+    def __init__(self, factory: Callable[[], BaseCheckpointSaver], mode: str) -> None:
+        self.factory = factory
+        self.saver = factory()
         self.is_async = mode == "async"
+
+    def reopen(self) -> None:
+        """Switch to a new saver over the same storage, like a restarted replica."""
+        self.saver = self.factory()
 
     async def put(
         self, config: RunnableConfig, cp: Checkpoint, meta: dict[str, Any]
@@ -83,14 +89,15 @@ class Ops:
             self.saver.delete_thread(thread_id)
 
 
-def _fs_saver() -> BaseCheckpointSaver:
-    # MemoryFileSystem shares one store per process, so each saver gets its own root.
-    return DataRobotFileSystemCheckpointSaver(fs=MemoryFileSystem(), root=f"/cf-{uuid.uuid4()}")
+def _fs_factory() -> Callable[[], BaseCheckpointSaver]:
+    # MemoryFileSystem shares one store per process, so each test gets its own root.
+    root = f"/cf-{uuid.uuid4()}"
+    return lambda: DataRobotFileSystemCheckpointSaver(fs=MemoryFileSystem(), root=root)
 
 
-def _memory_service_saver() -> BaseCheckpointSaver:
-    fake = FakeMemoryService()
-    return MemoryServiceSaver(
+def _memory_sessions_factory() -> Callable[[], BaseCheckpointSaver]:
+    fake = FakeMemorySessions()
+    return lambda: MemorySessionsCheckpointSaver(
         endpoint=BASE_URL,
         api_token=TOKEN,
         memory_space_id=SPACE_ID,
@@ -99,14 +106,14 @@ def _memory_service_saver() -> BaseCheckpointSaver:
     )
 
 
-@pytest.fixture(params=["fs", "memory_service"])
-def saver(request: pytest.FixtureRequest) -> BaseCheckpointSaver:
-    return _fs_saver() if request.param == "fs" else _memory_service_saver()
+@pytest.fixture(params=["fs", "memory_sessions"])
+def factory(request: pytest.FixtureRequest) -> Callable[[], BaseCheckpointSaver]:
+    return _fs_factory() if request.param == "fs" else _memory_sessions_factory()
 
 
 @pytest.fixture(params=["sync", "async"])
-def ops(request: pytest.FixtureRequest, saver: BaseCheckpointSaver) -> Ops:
-    return Ops(saver, request.param)
+def ops(request: pytest.FixtureRequest, factory: Callable[[], BaseCheckpointSaver]) -> Ops:
+    return Ops(factory, request.param)
 
 
 def _cfg(thread_id: str, ns: str = "", checkpoint_id: str | None = None) -> RunnableConfig:
@@ -314,3 +321,39 @@ async def test_graph_interrupt_resumes_from_stored_checkpoint(ops: Ops) -> None:
     # THEN the first run stops at the interrupt and the resume finishes from saved state
     assert first["__interrupt__"][0].value == "approve?"
     assert final["log"] == ["planned", "review:yes", "written"]
+
+
+async def test_new_saver_reads_what_another_wrote(ops: Ops) -> None:
+    # GIVEN checkpoints and writes stored by one saver
+    ids = await _put_chain(ops, "t-reopen", 2)
+    await ops.put_writes(_cfg("t-reopen", checkpoint_id=ids[-1]), [("a", 1)], "task")
+
+    # WHEN a new saver over the same storage reads them, like a restarted replica
+    ops.reopen()
+    latest = await ops.get(_cfg("t-reopen"))
+    listed = await ops.list(_cfg("t-reopen"))
+
+    # THEN it sees the same checkpoints, values and pending writes
+    assert latest is not None
+    assert latest.checkpoint["channel_values"] == {"n": 1}
+    assert latest.pending_writes == [("task", "a", 1)]
+    assert [t.config["configurable"]["checkpoint_id"] for t in listed] == ids[::-1]
+
+
+async def test_graph_resumes_on_a_new_saver(ops: Ops) -> None:
+    # GIVEN a graph that paused for review on one saver
+    config: RunnableConfig = {"configurable": {"thread_id": "t-graph-reopen"}}
+    if ops.is_async:
+        await _review_graph(ops.saver).ainvoke({"log": []}, config)
+    else:
+        _review_graph(ops.saver).invoke({"log": []}, config)
+
+    # WHEN a new saver over the same storage resumes it
+    ops.reopen()
+    if ops.is_async:
+        final = await _review_graph(ops.saver).ainvoke(Command(resume="ok"), config)
+    else:
+        final = _review_graph(ops.saver).invoke(Command(resume="ok"), config)
+
+    # THEN the run finishes from the stored state
+    assert final["log"] == ["planned", "review:ok", "written"]

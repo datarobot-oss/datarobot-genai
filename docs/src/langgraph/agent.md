@@ -45,4 +45,4 @@ Patterns visible in the file:
 
 The sample `myagent.py` can include a **review** node that calls LangGraph’s **`interrupt()`** between other nodes (planner → **human review** → writer). That pattern needs a **checkpointer** and a stable **`thread_id`** across the interrupt and resume requests. See [hitl.md](hitl.md) to read more about behavior, `langgraph_resume`, and `HITL_E2E_CHECKPOINTER` example from e2e-tests.
 
-For deployed agents, `MemoryServiceSaver.from_env()` keeps checkpoints in a DataRobot memory space (see [hitl.md](hitl.md#passing-a-checkpointer)).
+For deployed agents, `MemorySessionsCheckpointSaver.from_env()` keeps checkpoints in DataRobot memory sessions (see [hitl.md](hitl.md#passing-a-checkpointer)).

@@ -36,7 +36,7 @@ flowchart TD
 | Option | Constructor | Resume across requests? | Typical use |
 |--------|-------------|-------------------------|-------------|
 | **None** (default) | omit `checkpointer` | No | Graphs without `interrupt()` / HITL |
-| **Memory Service** | `checkpointer=MemoryServiceSaver.from_env()` | Yes, across restarts and replicas | Deployed agents on DataRobot |
+| **Memory sessions** | `checkpointer=MemorySessionsCheckpointSaver.from_env()` | Yes, across restarts and replicas | Deployed agents on DataRobot |
 | **Any saver** | `checkpointer=...` | Depends on saver | E2E (`InMemorySaver`), DR FS, Postgres, etc. |
 
 **1. No checkpointer** (default):
@@ -55,12 +55,12 @@ HITL_CHECKPOINTER = InMemorySaver()
 agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
 ```
 
-**3. DataRobot Memory Service (durable)**: checkpoints live in a memory space, so a paused run resumes after a restart or on another replica. Switching from `InMemorySaver` is one line:
+**3. DataRobot memory sessions (durable)**: checkpoints live in a memory space as memory sessions, so a paused run resumes after a restart or on another replica. It uses the memory sessions API that agent memory already uses. Switching from `InMemorySaver` is one line:
 
 ```python
-from datarobot_genai.langgraph.memory_service_checkpointer import MemoryServiceSaver
+from datarobot_genai.langgraph.memory_sessions_checkpointer import MemorySessionsCheckpointSaver
 
-HITL_CHECKPOINTER = MemoryServiceSaver.from_env()  # was: InMemorySaver()
+HITL_CHECKPOINTER = MemorySessionsCheckpointSaver.from_env()  # was: InMemorySaver()
 
 agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
 ```
@@ -69,24 +69,27 @@ agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
 
 | Variable | Meaning |
 |----------|---------|
-| `DATAROBOT_ENDPOINT` | DataRobot API endpoint, for example `https://app.datarobot.com/api/v2`. The saver calls the Memory Service at `{DATAROBOT_ENDPOINT}/memory`. |
+| `DATAROBOT_ENDPOINT` | DataRobot API endpoint, for example `https://app.datarobot.com/api/v2`. Sessions are reached at `{DATAROBOT_ENDPOINT}/memory`. |
 | `DATAROBOT_API_TOKEN` | API token. The memory space's access checks apply to it; the agent never holds database credentials. |
 | `AGENT_MEMORY_SPACE_ID` | ID of an existing memory space, the same one agent memory uses. The saver does not create memory spaces. |
 
+How it stores state:
+
+- Each LangGraph thread gets one memory session, found by a deduplication key made from a hash of the `thread_id`. All checkpoint namespaces of the thread share it, and replicas that start the same thread at once end up with the same session.
+- Each `put()` or `put_writes()` call appends one unit of records to the session as `status` events. Channel values are stored once per channel version, as in LangGraph's in-memory saver, so unchanged state is not written again with every checkpoint.
+- A unit is split into events of at most `max_event_chars` characters (500,000 by default; the service allows 1,000,000) and sent in as few batch calls as possible. A batch call is atomic and holds at most 200 events and `max_batch_chars` characters (2,000,000 by default; the service allows 20,000,000). A larger unit needs several batch calls.
+- Readers apply a unit only when all of its events are present. If a call fails partway, it raises and its partial events are ignored by every reader, so a half-stored `put_writes()` is never mistaken for a complete one. When the client retries a batch whose response was lost, the log may hold a unit twice; readers apply it once.
+- Reads replay new events of the thread into an in-process cache and answer from it, so a read costs one request when nothing changed. `cached_threads` (256 by default) bounds the cache; an evicted thread is replayed from its log on the next read.
+
 Notes:
 
-- The Memory Service must expose the checkpoint API (`/{memory_space_id}/checkpoints/...`).
-- The saver's own HTTP clients retry timeouts, connection errors, HTTP 429 and HTTP 5xx with exponential backoff, honouring `Retry-After`. A client you pass with `client=` or `async_client=` is used as it is and retries only if its transport does. Other errors raise `MemoryServiceCheckpointError`; the saver never falls back to in-memory state.
-- `get_tuple()` returns `None` only when the service says the checkpoint does not exist. Any other 404, such as a wrong endpoint or a missing memory space, raises.
-- `thread_id`, `checkpoint_ns` and `checkpoint_id` can be strings, ints or UUIDs; they are sent as `str()`. `thread_id` and `checkpoint_id` cannot contain `/`, `checkpoint_id` cannot be `latest`, and IDs have length limits (thread 512, checkpoint 256, namespace 1024, task ID 256, task path 1024, channel 512 characters). The saver raises `ValueError` before sending a request that breaks these rules.
-- `list()` needs a `thread_id` in the config, because the API lists one thread at a time. It follows the service's paging cursor until there are no more pages or `limit` is reached; a page can be shorter than `limit` when its checkpoints are large. With a `checkpoint_id` in the config it reads only that checkpoint.
-- `list(filter=...)`: top-level values that are JSON scalars (strings, numbers, booleans, null) are matched by the service. Objects, lists and values that are not JSON are compared by equality on the client against the loaded metadata, as in LangGraph's in-memory saver.
-- Each `put()` stores the whole checkpoint, including channel values that did not change. A long thread whose state keeps growing, such as a message list, can reach the service's size limit. Keep large data such as documents and files out of graph state. Storing each channel value once per version is possible future work.
-- When a checkpoint, a write, the metadata or a whole request is larger than the service allows (its `CHECKPOINT_MAX_BYTES` and `CHECKPOINT_MAX_REQUEST_BYTES` settings), the saver raises `MemoryServiceCheckpointTooLargeError` with the service's reason.
-- Each `put_writes()` call is sent as one request, so it is stored completely or not at all. A call with more than 1000 writes, or larger than `max_writes_request_bytes` (8 MiB by default, keep it below the service's `CHECKPOINT_MAX_REQUEST_BYTES`), raises `MemoryServiceCheckpointTooLargeError` before anything is sent.
-- Writes to a checkpoint the service does not have raise `MemoryServiceCheckpointNotFoundError`. LangGraph always stores a checkpoint before its writes, so this means the checkpoint was deleted or pruned.
-- The service may keep only the newest checkpoints of each thread (its `CHECKPOINT_KEEP_LAST` setting, 20 by default). `list()` history is bounded by that number, and you cannot resume from or time travel to a checkpoint older than the newest N.
-- `delete_thread()` succeeds for a thread with no checkpoints. It raises when the memory space is missing.
+- The saver's own HTTP clients retry timeouts, connection errors, HTTP 429 and HTTP 5xx with exponential backoff, honouring `Retry-After`. A client you pass with `client=` or `async_client=` is used as it is and retries only if its transport does. Other errors raise `MemorySessionsCheckpointError`; the saver never falls back to in-memory state.
+- `get_tuple()` returns `None` only when the thread has no such checkpoint. A missing memory space or a bad token raises.
+- `thread_id`, `checkpoint_ns` and `checkpoint_id` can be strings, ints or UUIDs; they are converted with `str()`.
+- `list()` needs a `thread_id` in the config, because the log is per thread. Filters compare metadata values by equality, as in LangGraph's in-memory saver.
+- Sessions use the service's default retention unless you pass `session_ttl_seconds=`, which sets a soft-delete lifecycle strategy on each new session. When a session expires, its thread's checkpoints are gone.
+- The log is append-only: every checkpoint of a thread is kept until `delete_thread()` or the session's retention removes the session. A very long thread keeps growing its log, and a new replica replays all of it on first read.
+- `delete_thread()` soft-deletes the thread's session and succeeds for a thread that was never stored. It raises when the memory space is missing.
 
 ## What clients see in the event stream
 
