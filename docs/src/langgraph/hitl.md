@@ -75,11 +75,20 @@ agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
 
 How it stores state:
 
-- Each LangGraph thread gets one memory session, found by a deduplication key made from a hash of the `thread_id`. All checkpoint namespaces of the thread share it, and replicas that start the same thread at once end up with the same session.
+- Each LangGraph thread gets one memory session, found by a deduplication key made from a hash of the `thread_id`. All checkpoint namespaces of the thread share it, and replicas that start the same thread at once end up with the same session. Only a session whose key matches exactly is read or deleted.
 - Each `put()` or `put_writes()` call appends one unit of records to the session as `status` events. Channel values are stored once per channel version, as in LangGraph's in-memory saver, so unchanged state is not written again with every checkpoint.
-- A unit is split into events of at most `max_event_chars` characters (500,000 by default; the service allows 1,000,000) and sent in as few batch calls as possible. A batch call is atomic and holds at most 200 events and `max_batch_chars` characters (2,000,000 by default; the service allows 20,000,000). A larger unit needs several batch calls.
-- Readers apply a unit only when all of its events are present. If a call fails partway, it raises and its partial events are ignored by every reader, so a half-stored `put_writes()` is never mistaken for a complete one. When the client retries a batch whose response was lost, the log may hold a unit twice; readers apply it once.
-- Reads replay new events of the thread into an in-process cache and answer from it, so a read costs one request when nothing changed. `cached_threads` (256 by default) bounds the cache; an evicted thread is replayed from its log on the next read.
+- A unit is split into events whose serialized form is at most `max_event_chars` characters (500,000 by default, at most 900,000; the service allows 1,000,000) and sent in as few batch calls as possible. A batch call is atomic and holds at most 200 events and `max_batch_chars` serialized characters (2,000,000 by default, at most 18,000,000; the service allows 20,000,000). A larger unit needs several batch calls.
+- Readers apply a unit in log order, only when all of its events are present, and all or nothing. If a call fails partway, it raises and its partial events are ignored by every reader, so a half-stored `put_writes()` is never mistaken for a complete one. When the client retries a batch whose response was lost, the log may hold a unit twice; readers apply it once. A unit that cannot be read raises on every read instead of being skipped.
+- Reads replay new events of the thread, by sequence id, into a per-thread in-process cache and answer from it, so a read costs one request when nothing changed. If events were deleted or ids reused, the reader notices and replays the thread from the start. `cached_threads` (256 by default) bounds the cache; an evicted thread is replayed from its log on the next read.
+- The log is never compacted. A thread's session keeps every unit until the thread is deleted or the session expires, and a replica that has not cached the thread replays its whole log on the first read.
+- Parts of a unit still incomplete `replay_window_events` (10,000 by default) events after its first part are dropped with a warning, and applied unit ids are remembered for the same window.
+
+Retention:
+
+- Without options, the service applies its default session strategy, which soft-deletes a session a fixed time after it was created, however active the thread is.
+- `session_ttl_seconds=` sets that age explicitly; a thread that must live longer needs a longer TTL.
+- `session_idle_seconds=` instead deletes a session that had no new events for that long, which suits long-lived threads. Pass one or the other.
+- When a thread's session is gone, a `put()` that continues from an earlier checkpoint raises `MemorySessionsThreadStateLostError` instead of storing a checkpoint whose parent and channel values are missing, and so does any write to a session the saver was using. A new run on the thread starts a new session.
 
 Notes:
 
@@ -87,8 +96,6 @@ Notes:
 - `get_tuple()` returns `None` only when the thread has no such checkpoint. A missing memory space or a bad token raises.
 - `thread_id`, `checkpoint_ns` and `checkpoint_id` can be strings, ints or UUIDs; they are converted with `str()`.
 - `list()` needs a `thread_id` in the config, because the log is per thread. Filters compare metadata values by equality, as in LangGraph's in-memory saver.
-- Sessions use the service's default retention unless you pass `session_ttl_seconds=`, which sets a soft-delete lifecycle strategy on each new session. When a session expires, its thread's checkpoints are gone.
-- The log is append-only: every checkpoint of a thread is kept until `delete_thread()` or the session's retention removes the session. A very long thread keeps growing its log, and a new replica replays all of it on first read.
 - `delete_thread()` soft-deletes the thread's session and succeeds for a thread that was never stored. It raises when the memory space is missing.
 
 ## What clients see in the event stream

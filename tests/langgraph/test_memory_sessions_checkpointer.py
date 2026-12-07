@@ -286,7 +286,7 @@ def test_duplicated_units_are_applied_once(fake: FakeMemorySessions) -> None:
     first_unit = copy.deepcopy(_only_session(fake).events[-1])
     saver.put_writes(out, [("__interrupt__", "second"), ("a", 2)], "task")
     session = _only_session(fake)
-    session.events.append({**first_unit, "sequenceId": len(session.events)})
+    session.events.append({**first_unit, "sequenceId": session.next_sequence()})
 
     # WHEN a new saver replays the log
     tup = _saver(fake).get_tuple(out)
@@ -304,7 +304,7 @@ def test_events_the_saver_did_not_write_are_skipped(fake: FakeMemorySessions) ->
     saver = _saver(fake)
     out = _put(saver, _cfg("t1"))
     session = _only_session(fake)
-    session.events.append({"body": {"content": "hello"}, "sequenceId": len(session.events)})
+    session.events.append({"body": {"content": "hello"}, "sequenceId": session.next_sequence()})
 
     # WHEN a new saver reads it, THEN the foreign event is ignored
     assert _saver(fake).get_tuple(out) is not None
@@ -334,10 +334,10 @@ def test_reads_fetch_only_the_new_tail(fake: FakeMemorySessions) -> None:
     saver.get_tuple(config)
     saver.get_tuple(_cfg("t1"))
 
-    # THEN each read is one events call starting after its own appends
+    # THEN each read is one events call that re-reads only the last replayed event
     gets = [r for r in fake.requests if r.method == "GET"]
     assert len(gets) == 2
-    assert all(r.url.params["offset"] == "2" for r in gets)
+    assert all(r.url.params["offset"] == "1" for r in gets)
 
 
 def test_appends_from_another_replica_are_picked_up(fake: FakeMemorySessions) -> None:
@@ -369,7 +369,7 @@ def test_long_logs_are_read_page_by_page(fake: FakeMemorySessions) -> None:
 
     # THEN it pages through the log
     offsets = [r.url.params["offset"] for r in fake.requests if r.url.path.endswith("/events/")]
-    assert offsets == ["0", str(msc.PAGE_SIZE)]
+    assert offsets == ["0", str(msc.PAGE_SIZE - 1)]
     assert len(listed) == msc.PAGE_SIZE + 20
 
 
@@ -607,11 +607,15 @@ def test_from_env_names_every_missing_variable(monkeypatch: pytest.MonkeyPatch) 
         {"memory_space_id": ""},
         {"max_retries": -1},
         {"max_event_chars": 0},
-        {"max_event_chars": 1_000_001},
+        {"max_event_chars": 999},
         {"max_event_chars": 1000, "max_batch_chars": 999},
-        {"max_batch_chars": 20_000_001},
         {"cached_threads": 0},
         {"session_ttl_seconds": 0},
+        {"session_idle_seconds": 0},
+        {"session_ttl_seconds": 60, "session_idle_seconds": 60},
+        {"max_event_chars": 900_001},
+        {"max_batch_chars": 18_000_001},
+        {"replay_window_events": 0},
         {"client": httpx.Client(), "transport": httpx.MockTransport(lambda r: httpx.Response(200))},
         {
             "async_client": httpx.AsyncClient(),
@@ -696,3 +700,315 @@ async def test_close_inside_running_loop_points_to_aclose(fake: FakeMemorySessio
     with pytest.raises(RuntimeError, match="aclose"):
         saver.close()
     await saver.aclose()
+
+
+def _pending(saver: MemorySessionsCheckpointSaver, config: RunnableConfig) -> list[Any]:
+    tup = saver.get_tuple(config)
+    assert tup is not None
+    return sorted(tup.pending_writes or [])
+
+
+def test_unreadable_unit_fails_every_read_and_applies_nothing(fake: FakeMemorySessions) -> None:
+    # GIVEN a unit whose blob record is fine but whose checkpoint record is corrupt
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"), {"v": 1})
+    event = _only_session(fake).events[0]
+    original = event["body"]["content"]
+    payload = json.loads(original)
+    payload["records"][-1]["cp"] = ["msgpack", "not base64!"]
+    event["body"]["content"] = json.dumps(payload)
+
+    # WHEN a new saver reads it twice
+    reader = _saver(fake)
+    for _ in range(2):
+        with pytest.raises(MemorySessionsCheckpointError, match=event["body"]["unit"]):
+            reader.get_tuple(out)
+
+    # THEN nothing of the unit reached the cache, and once the log is repaired it applies
+    state = reader._threads["t1"]
+    assert state.watermark is None and dict(state.cache.blobs) == {}
+    event["body"]["content"] = original
+    tup = reader.get_tuple(out)
+    assert tup is not None and tup.checkpoint["channel_values"] == {"v": 1}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_writes_after_the_session_expired_raise(fake: FakeMemorySessions, mode: str) -> None:
+    # GIVEN a run whose thread session expires after its first checkpoint
+    saver = _saver(fake)
+    out = _put(saver, _cfg("t1"), {"v": 1})
+    assert saver.get_tuple(out) is not None
+    _only_session(fake).deleted = True
+
+    # WHEN the run stores writes, then continues from that checkpoint
+    with pytest.raises(msc.MemorySessionsThreadStateLostError, match="expired or was deleted"):
+        if mode == "async":
+            await saver.aput_writes(out, [("a", 1)], "task")
+        else:
+            saver.put_writes(out, [("a", 1)], "task")
+    child = empty_checkpoint()
+    with pytest.raises(msc.MemorySessionsThreadStateLostError, match="no longer holds"):
+        if mode == "async":
+            await saver.aput(out, child, {"step": 1}, {})
+        else:
+            saver.put(out, child, {"step": 1}, {})
+
+    # THEN no session was recreated with a checkpoint pointing at missing state
+    assert fake.live() == []
+
+    # AND a new run on the thread starts a new session
+    _put(saver, _cfg("t1"), {"v": 2})
+    assert len(fake.live()) == 1
+
+
+def test_a_fresh_replica_cannot_continue_an_expired_thread(fake: FakeMemorySessions) -> None:
+    # GIVEN a thread whose session expired, and a replica that never cached it
+    out = _put(_saver(fake), _cfg("t1"), {"v": 1})
+    _only_session(fake).deleted = True
+
+    # WHEN that replica continues from the old checkpoint, THEN it raises and creates nothing
+    with pytest.raises(msc.MemorySessionsThreadStateLostError, match="no longer holds"):
+        _saver(fake).put(out, empty_checkpoint(), {"step": 1}, {})
+    assert fake.live() == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "strategies"),
+    [
+        ({}, []),
+        ({"session_ttl_seconds": 3600}, [{"type": "soft_delete", "trigger": {"ttl": 3600}}]),
+        ({"session_idle_seconds": 600}, [{"type": "soft_delete", "trigger": {"idle": 600}}]),
+    ],
+)
+def test_retention_options_become_lifecycle_strategies(
+    fake: FakeMemorySessions, kwargs: dict[str, Any], strategies: list[Any]
+) -> None:
+    # GIVEN a saver with a retention option, WHEN it creates a session
+    _put(_saver(fake, **kwargs), _cfg("t1"))
+
+    # THEN the session carries the matching soft-delete strategy
+    assert _only_session(fake).body["lifecycleStrategies"] == strategies
+
+
+async def test_eviction_during_a_read_does_not_lose_the_answer(fake: FakeMemorySessions) -> None:
+    # GIVEN two stored threads and a saver that caches one thread, whose read of t1 is held
+    writer = _saver(fake)
+    t1 = _put(writer, _cfg("t1"), {"v": 1})
+    _put(writer, _cfg("t2"), {"v": 2})
+    t1_session = next(s.id for s in fake.live() if s.dedup_key == msc._dedup_key("t1"))
+    gate = asyncio.Event()
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await request.aread()
+            if t1_session in request.url.path and request.url.path.endswith("/events/"):
+                await gate.wait()
+            return fake.handle(request)
+
+    saver = MemorySessionsCheckpointSaver(
+        endpoint=BASE_URL,
+        api_token=TOKEN,
+        memory_space_id=SPACE_ID,
+        async_transport=_Held(),
+        cached_threads=1,
+    )
+
+    # WHEN t2 is read, evicting t1, while the read of t1 waits on the service
+    read_t1 = asyncio.create_task(saver.aget_tuple(t1))
+    await asyncio.sleep(0)
+    assert await saver.aget_tuple(_cfg("t2")) is not None
+    gate.set()
+
+    # THEN the read of t1 still answers from the state it replayed
+    tup = await read_t1
+    assert tup is not None and tup.checkpoint["channel_values"] == {"v": 1}
+    await saver.aclose()
+
+
+def test_interleaved_writers_resolve_like_a_fresh_replay(fake: FakeMemorySessions) -> None:
+    # GIVEN two replicas that both read a checkpoint
+    first = _saver(fake)
+    second = _saver(fake)
+    out = _put(first, _cfg("t1"))
+    assert second.get_tuple(out) is not None
+
+    # WHEN both write the same task's regular and special channels, each unaware of the other
+    first.put_writes(out, [("a", "first"), ("__interrupt__", "first")], "task")
+    second.put_writes(out, [("a", "second"), ("__interrupt__", "second")], "task")
+    first.put_writes(out, [("b", "first"), ("__error__", "first")], "task-2")
+
+    # THEN every replica, and a fresh one, sees log order: regular first wins, special last wins
+    expected = [
+        ("task", "__interrupt__", "second"),
+        ("task", "a", "first"),
+        ("task-2", "__error__", "first"),
+        ("task-2", "b", "first"),
+    ]
+    assert _pending(first, out) == expected
+    assert _pending(second, out) == expected
+    assert _pending(_saver(fake), out) == expected
+
+
+def test_sessions_with_another_dedup_key_are_never_used(fake: FakeMemorySessions) -> None:
+    # GIVEN a session list response that also returns a session with a different key
+    saver = _saver(fake)
+    _put(_saver(fake), _cfg("other"))
+    other = _only_session(fake)
+
+    def _loose_filter(request: httpx.Request) -> httpx.Response | None:
+        if request.method == "GET" and request.url.path.endswith("/sessions/"):
+            item = {"id": other.id, "deduplicationKey": other.dedup_key, "participants": []}
+            return httpx.Response(
+                200, json={"items": [item], "offset": 0, "limit": 100, "total": 1}
+            )
+        return None
+
+    # WHEN the saver reads and deletes thread t1
+    fake.injected.append(_loose_filter)
+    assert saver.get_tuple(_cfg("t1")) is None
+    fake.injected.append(_loose_filter)
+    saver.delete_thread("t1")
+
+    # THEN the other thread's session was neither read nor deleted
+    assert fake.live() == [other]
+    assert not [r for r in fake.requests if r.method == "DELETE"]
+
+
+def test_sequence_ids_need_not_start_at_zero(fake: FakeMemorySessions) -> None:
+    # GIVEN a service whose first event id is large
+    fake.first_sequence = 123_456
+    saver = _saver(fake)
+
+    # WHEN a thread is written and read by a new saver
+    config = _put(saver, _cfg("t1"), {"v": 1})
+    config = _put(saver, config, {"v": 2}, step=1)
+
+    # THEN both savers see both checkpoints
+    assert [e["sequenceId"] for e in _only_session(fake).events] == [123_456, 123_457]
+    assert len(list(saver.list(_cfg("t1")))) == 2
+    assert len(list(_saver(fake).list(_cfg("t1")))) == 2
+
+
+def test_deleted_events_make_the_reader_replay_again(fake: FakeMemorySessions) -> None:
+    # GIVEN a reader that replayed a log holding a foreign event
+    writer = _saver(fake)
+    reader = _saver(fake)
+    config = _put(writer, _cfg("t1"), {"v": 1})
+    session = _only_session(fake)
+    session.events.append({"body": {"content": "note"}, "sequenceId": session.next_sequence()})
+    config = _put(writer, config, {"v": 2}, step=1)
+    assert len(list(reader.list(_cfg("t1")))) == 2
+
+    # WHEN the foreign event is deleted, shifting positions, and the writer appends again
+    session.delete_event(session.events[1]["sequenceId"])
+    newest = _put(writer, config, {"v": 3}, step=2)
+
+    # THEN the reader notices and still sees the newest checkpoint
+    tup = reader.get_tuple(_cfg("t1"))
+    assert tup is not None
+    assert tup.config["configurable"]["checkpoint_id"] == newest["configurable"]["checkpoint_id"]
+
+
+def test_reused_sequence_ids_make_the_reader_replay_again(fake: FakeMemorySessions) -> None:
+    # GIVEN a reader that replayed two units
+    writer = _saver(fake)
+    reader = _saver(fake)
+    config = _put(writer, _cfg("t1"), {"v": 1})
+    _put(writer, config, {"v": 2}, step=1)
+    assert len(list(reader.list(_cfg("t1")))) == 2
+
+    # WHEN the last event is deleted and a new unit takes its sequence id
+    session = _only_session(fake)
+    reused = session.events[-1]["sequenceId"]
+    session.delete_event(reused)
+    replacement = _put(writer, config, {"v": 9}, step=5)
+
+    # THEN the reader replays the log and sees exactly what it now holds
+    assert session.events[-1]["sequenceId"] == reused
+    listed = list(reader.list(_cfg("t1")))
+    assert {t.metadata["step"] for t in listed} == {0, 5}
+    assert reader.get_tuple(replacement) is not None
+
+
+def test_events_stay_under_the_service_limit_with_escaping(fake: FakeMemorySessions) -> None:
+    # GIVEN a small event budget and a unit full of quotes once embedded as JSON
+    saver = _saver(fake, max_event_chars=1000, max_batch_chars=5000)
+    out = _put(saver, _cfg("t1"))
+
+    # WHEN many tiny writes are stored
+    saver.put_writes(out, [(f"c{i}", i) for i in range(300)], "task")
+
+    # THEN every serialized event fits the budget, and every batch fits its budget
+    for request in _posts(fake, "/events/batch/"):
+        events = _body(request)["events"]
+        assert all(len(json.dumps(e)) <= 1000 for e in events)
+        assert sum(len(json.dumps(e)) + 2 for e in events) + 2 <= 5000
+    assert len(_pending(_saver(fake), out)) == 300
+
+
+def test_largest_events_fit_the_service_limit(fake: FakeMemorySessions) -> None:
+    # GIVEN the largest event budget the saver allows
+    saver = _saver(fake, max_event_chars=msc.MAX_EVENT_CHARS, max_batch_chars=msc.MAX_BATCH_CHARS)
+
+    # WHEN a value larger than one event is stored
+    out = _put(saver, _cfg("t1"), {"doc": "q" * 2_000_000})
+
+    # THEN each event is within the budget and the fake, which counts whole bodies, took them
+    events = _only_session(fake).events
+    assert len(events) >= 3
+    assert all(len(json.dumps(e["body"])) <= msc.MAX_EVENT_CHARS for e in events)
+    tup = _saver(fake).get_tuple(out)
+    assert tup is not None and len(tup.checkpoint["channel_values"]["doc"]) == 2_000_000
+
+
+def test_stale_partial_units_and_old_unit_ids_are_dropped(
+    fake: FakeMemorySessions, caplog: pytest.LogCaptureFixture
+) -> None:
+    # GIVEN a unit cut short, followed by many complete units, and a small replay window
+    writer = _saver(fake, max_event_chars=1000, max_batch_chars=2000)
+    out = _put(writer, _cfg("t1"))
+    fake.injected.append(_fail_nth_batch(fake, 2))
+    with pytest.raises(MemorySessionsCheckpointError):
+        writer.put_writes(out, [(f"c{i}", "z" * 400) for i in range(20)], "lost")
+    for i in range(30):
+        writer.put_writes(out, [("n", i)], f"task-{i}")
+
+    # WHEN a reader with a ten-event window replays the log
+    reader = _saver(fake, replay_window_events=10)
+    with caplog.at_level("WARNING"):
+        writes = _pending(reader, out)
+
+    # THEN the partial unit is dropped with a warning and only recent unit ids are kept
+    state = reader._threads["t1"]
+    assert state.pending == {}
+    assert len(state.done) <= 11
+    assert "Dropping incomplete checkpoint unit" in caplog.text
+    assert len(writes) == 30
+
+
+def test_clients_are_created_once_across_threads(fake: FakeMemorySessions) -> None:
+    # GIVEN a saver used from many threads and event loops at once
+    import concurrent.futures
+
+    saver = _saver(fake)
+    _put(saver, _cfg("t1"))
+
+    def _work(i: int) -> None:
+        assert saver.get_tuple(_cfg("t1")) is not None
+
+        async def _a() -> None:
+            assert await saver.aget_tuple(_cfg("t1")) is not None
+
+        asyncio.run(_a())
+
+    # WHEN they all read
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_work, range(32)))
+    clients = [c for _, c in saver._async_clients.values()] + list(saver._stale_async_clients)
+    sync_client = saver._client
+
+    # THEN one sync client exists, and closing closes every async client created
+    saver.close()
+    assert sync_client is not None and sync_client.is_closed
+    assert clients and all(c.is_closed for c in clients)
+    assert not saver._async_clients and not saver._stale_async_clients

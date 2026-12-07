@@ -11,8 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `checkpointer=MemorySessionsCheckpointSaver.from_env()` in place of `InMemorySaver()`.
   `from_env()` reads `DATAROBOT_ENDPOINT`, `DATAROBOT_API_TOKEN` and `AGENT_MEMORY_SPACE_ID`. It
   uses the existing memory sessions API: one session per thread, holding an append-only log of
-  events. A `put()` or `put_writes()` call that fails partway raises, and readers ignore its
-  partial events.
+  events, replayed in log order. A `put()` or `put_writes()` call that fails partway raises,
+  and readers ignore its partial events. A write that continues from a checkpoint whose session
+  expired raises `MemorySessionsThreadStateLostError`.
 - `langgraph`: `DataRobotFileSystemCheckpointSaver` and `MemorySessionsCheckpointSaver` share one
   channel version helper. Versions are numbered as before.
 - `langgraph`: The `langgraph` extra now lists `httpx` directly. It was already installed through

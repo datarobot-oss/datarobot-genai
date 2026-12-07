@@ -50,6 +50,16 @@ class FakeSession:
     body: dict[str, Any]
     events: list[dict[str, Any]] = field(default_factory=list)
     deleted: bool = False
+    first_sequence: int = 0
+
+    def next_sequence(self) -> int:
+        # Like the service: max(sequence_id) + 1, so ids need not start at 0 and can be reused.
+        if not self.events:
+            return self.first_sequence
+        return max(e["sequenceId"] for e in self.events) + 1
+
+    def delete_event(self, sequence: int) -> None:
+        self.events = [e for e in self.events if e["sequenceId"] != sequence]
 
 
 @dataclass
@@ -58,6 +68,8 @@ class FakeMemorySessions:
 
     space_id: str = SPACE_ID
     token: str = TOKEN
+    # Non-zero, so nothing may assume sequence ids equal log positions.
+    first_sequence: int = 1000
     sessions: dict[str, FakeSession] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
     # Each entry runs before normal handling; return a response or raise to simulate failures.
@@ -127,7 +139,9 @@ class FakeMemorySessions:
                         "existingSessionId": existing.id,
                     },
                 )
-        session = FakeSession(id=str(uuid.uuid4()), dedup_key=key, body=body)
+        session = FakeSession(
+            id=str(uuid.uuid4()), dedup_key=key, body=body, first_sequence=self.first_sequence
+        )
         self.sessions[session.id] = session
         return httpx.Response(201, json=self._session_json(session))
 
@@ -169,8 +183,11 @@ class FakeMemorySessions:
         total = 0
         for event in events:
             content = (event.get("body") or {}).get("content")
-            if not isinstance(content, str) or not 1 <= len(content) <= MAX_EVENT_CHARS:
-                return _error(422, "content length")
+            if not isinstance(content, str) or not content:
+                return _error(422, "content required")
+            # Stricter than the service: the whole serialized body must fit the content limit.
+            if len(json.dumps(event["body"])) > MAX_EVENT_CHARS:
+                return _error(422, "event body too long")
             if event.get("type", "message") not in EVENT_TYPES:
                 return _error(422, "event type")
             if event.get("type", "message") == "message" and len(content) > 100_000:
@@ -187,7 +204,7 @@ class FakeMemorySessions:
                 "eventType": event.get("type", "message"),
                 "emitterType": event["emitter"]["type"],
                 "emitterId": event["emitter"].get("id"),
-                "sequenceId": len(session.events),
+                "sequenceId": session.next_sequence(),
                 "createdAt": "2026-01-01T00:00:00Z",
             }
             session.events.append(item)
