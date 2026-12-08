@@ -82,6 +82,11 @@ class Ops:
             return [t async for t in self.saver.alist(config, **kwargs)]
         return list(self.saver.list(config, **kwargs))
 
+    async def history(self, config: RunnableConfig, channels: list[str]) -> Any:
+        if self.is_async:
+            return await self.saver.aget_delta_channel_history(config=config, channels=channels)
+        return self.saver.get_delta_channel_history(config=config, channels=channels)
+
     async def delete(self, thread_id: str) -> None:
         if self.is_async:
             await self.saver.adelete_thread(thread_id)
@@ -357,3 +362,24 @@ async def test_graph_resumes_on_a_new_saver(ops: Ops) -> None:
 
     # THEN the run finishes from the stored state
     assert final["log"] == ["planned", "review:ok", "written"]
+
+
+async def test_delta_channel_history_walks_ancestors(ops: Ops) -> None:
+    # GIVEN a seed value on the root, writes on two ancestors and a pending write on the target
+    root = await ops.put(_cfg("t-hist"), _checkpoint({"msgs": ["a"]}), {"step": 0})
+    await ops.put_writes(root, [("msgs", "b"), ("other", 1)], "task")
+    middle = await ops.put(root, _checkpoint(), {"step": 1})
+    await ops.put_writes(middle, [("msgs", "c")], "task")
+    target = await ops.put(middle, _checkpoint(), {"step": 2})
+    await ops.put_writes(target, [("msgs", "pending")], "task")
+
+    # WHEN the history is read, then read again by a restarted replica
+    before = await ops.history(target, ["msgs", "unknown"])
+    ops.reopen()
+    after = await ops.history(target, ["msgs", "unknown"])
+
+    # THEN both reads give the seed and the ancestors' writes oldest first, not the target's
+    for result in (before, after):
+        assert result["msgs"]["seed"] == ["a"]
+        assert [(w[1], w[2]) for w in result["msgs"]["writes"]] == [("msgs", "b"), ("msgs", "c")]
+        assert result["unknown"] == {"writes": []}

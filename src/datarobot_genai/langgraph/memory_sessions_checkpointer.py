@@ -234,12 +234,17 @@ def _split_content(content: str, unit: str, budget: int) -> list[str]:
     while start < len(content):
         size = min(room, len(content) - start)
         while True:
-            # JSON escaping can only grow a chunk, so shrink until it fits.
-            over = len(json.dumps(content[start : start + size])) - 2 - room
-            if over <= 0:
+            cost = len(json.dumps(content[start : start + size])) - 2
+            if cost <= room:
                 break
-            size -= over
-        chunks.append(content[start : start + size])
+            if size == 1:
+                raise ValueError("A single character does not fit in max_event_chars.")
+            # Escaping only grows a chunk; shrink in proportion, keeping at least one character.
+            size = max(1, min(size - 1, size * room // cost))
+        chunk = content[start : start + size]
+        if not chunk:
+            raise RuntimeError("Splitting a checkpoint unit produced an empty chunk.")
+        chunks.append(chunk)
         start += size
     return chunks
 
@@ -280,6 +285,9 @@ class MemorySessionsCheckpointSaver(BaseCheckpointSaver[str]):
     - Reads replay new log events (by sequence id) into a per-thread cache, then answer from
       it. Each read costs one request when nothing changed. ``cached_threads`` bounds how many
       threads stay cached; an evicted thread is replayed from its log on its next read.
+    - Checkpoints are ordinary ``status`` events in the memory space: anyone who can read that
+      space's sessions and events can read the agent's state. Use a memory space dedicated to the
+      agent (or to one tenant) for checkpoints.
     - The log is never compacted: a thread's session keeps every unit until the thread is
       deleted or the session expires, and a replica that has not cached the thread replays the
       whole log on its first read.

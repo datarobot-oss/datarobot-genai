@@ -70,6 +70,8 @@ class FakeMemorySessions:
     token: str = TOKEN
     # Non-zero, so nothing may assume sequence ids equal log positions.
     first_sequence: int = 1000
+    # When set, session lists ignore the deduplicationKey filter, to test client-side matching.
+    ignore_dedup_filter: bool = False
     sessions: dict[str, FakeSession] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
     # Each entry runs before normal handling; return a response or raise to simulate failures.
@@ -155,14 +157,15 @@ class FakeMemorySessions:
         }
 
     def _list_sessions(self, params: httpx.QueryParams) -> httpx.Response:
+        offset = int(params.get("offset", "0"))
         limit = int(params.get("limit", "100"))
-        if not 0 < limit <= MAX_PAGE:
-            return _error(422, "limit")
-        key = params.get("deduplicationKey")
+        if not 0 < limit <= MAX_PAGE or offset < 0:
+            return _error(422, "offset or limit")
+        key = None if self.ignore_dedup_filter else params.get("deduplicationKey")
         found = [s for s in self.live() if key is None or s.dedup_key == key]
-        items = [self._session_json(s) for s in found[:limit]]
+        items = [self._session_json(s) for s in found[offset : offset + limit]]
         return httpx.Response(
-            200, json={"items": items, "offset": 0, "limit": limit, "total": len(found)}
+            200, json={"items": items, "offset": offset, "limit": limit, "total": len(found)}
         )
 
     def _list_events(self, session: FakeSession, params: httpx.QueryParams) -> httpx.Response:

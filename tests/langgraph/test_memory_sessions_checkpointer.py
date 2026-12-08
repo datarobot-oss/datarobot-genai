@@ -19,6 +19,8 @@ import asyncio
 import copy
 import hashlib
 import json
+import random
+import threading
 import time
 import uuid
 import warnings
@@ -930,8 +932,8 @@ def test_reused_sequence_ids_make_the_reader_replay_again(fake: FakeMemorySessio
     assert reader.get_tuple(replacement) is not None
 
 
-def test_events_stay_under_the_service_limit_with_escaping(fake: FakeMemorySessions) -> None:
-    # GIVEN a small event budget and a unit full of quotes once embedded as JSON
+def test_many_small_records_stay_under_the_event_budget(fake: FakeMemorySessions) -> None:
+    # GIVEN a small event budget and a unit of many small records
     saver = _saver(fake, max_event_chars=1000, max_batch_chars=5000)
     out = _put(saver, _cfg("t1"))
 
@@ -1012,3 +1014,225 @@ def test_clients_are_created_once_across_threads(fake: FakeMemorySessions) -> No
     assert sync_client is not None and sync_client.is_closed
     assert clients and all(c.is_closed for c in clients)
     assert not saver._async_clients and not saver._stale_async_clients
+
+
+def _within(seconds: float, fn: Any) -> Any:
+    """Run ``fn`` in a thread and fail if it does not finish in time (guards against hangs)."""
+    result: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            result["value"] = fn()
+        except BaseException as exc:
+            result["error"] = exc
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), f"did not finish within {seconds} seconds"
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+def _assert_split(content: str, budget: int) -> None:
+    unit = "u" * 32
+    chunks = _within(10, lambda: msc._split_content(content, unit, budget))
+    assert all(chunks), "empty chunk"
+    assert "".join(chunks) == content
+    for i, chunk in enumerate(chunks):
+        assert len(json.dumps(msc._event(unit, i, len(chunks), chunk))) <= budget
+
+
+@pytest.mark.parametrize("budget", [1000, msc.MAX_EVENT_CHARS])
+@pytest.mark.parametrize(
+    "payload",
+    ["\n", "\t", "\\", '"', "\x01", '\n\\"\t\x02', "é\U0001f600"],
+    ids=["newline", "tab", "backslash", "quote", "control", "mix", "unicode"],
+)
+def test_split_terminates_and_fits_when_every_character_escapes(budget: int, payload: str) -> None:
+    # GIVEN content where every character grows when JSON-escaped
+    content = payload * (3 * budget // len(payload))
+
+    # WHEN it is split, THEN it finishes quickly, fits the budget and joins back unchanged
+    _assert_split(content, budget)
+
+
+def test_split_random_strings_round_trip() -> None:
+    # GIVEN random strings mixing plain, escaped, control and non-ASCII characters
+    rng = random.Random(1234)
+    alphabet = 'abcXYZ019 "\\\n\t\r\x00\x01\x1f\x7féü中\U0001f600/'
+    for _ in range(200):
+        content = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 6000)))
+        budget = rng.randint(1000, 4000)
+
+        # WHEN each is split, THEN every chunk fits and the chunks join back
+        _assert_split(content, budget)
+
+
+def test_split_rejects_a_budget_that_cannot_hold_the_envelope() -> None:
+    # GIVEN a budget smaller than an event's own envelope, WHEN splitting, THEN it refuses
+    with pytest.raises(ValueError, match="too small"):
+        msc._split_content("abc", "u" * 32, 100)
+
+
+def test_units_full_of_escaped_characters_round_trip(fake: FakeMemorySessions) -> None:
+    # GIVEN a stored checkpoint and writes whose channel names escape twice in an event
+    saver = _saver(fake, max_event_chars=1000, max_batch_chars=20_000)
+    out = _put(saver, _cfg("t1"))
+    channels = ["\n" * 700, "\\" * 700, '"' * 700, '\t"\\\n' * 175]
+
+    # WHEN they are stored (guarded against hanging)
+    _within(10, lambda: saver.put_writes(out, [(c, i) for i, c in enumerate(channels)], "t"))
+
+    # THEN every event fits the budget and a new replica reads the writes back
+    for request in _posts(fake, "/events/batch/"):
+        assert all(len(json.dumps(e)) <= 1000 for e in _body(request)["events"])
+    assert _pending(_saver(fake), out) == sorted(("t", c, i) for i, c in enumerate(channels))
+
+
+def _history_chain(saver: MemorySessionsCheckpointSaver) -> tuple[RunnableConfig, RunnableConfig]:
+    root = _put(saver, _cfg("t1"), {"msgs": ["a"]})
+    saver.put_writes(root, [("msgs", "b"), ("other", 1)], "task")
+    middle = saver.put(root, empty_checkpoint(), {"step": 1}, {})
+    saver.put_writes(middle, [("msgs", "c")], "task")
+    target = saver.put(middle, empty_checkpoint(), {"step": 2}, {})
+    saver.put_writes(target, [("msgs", "pending")], "task")
+    return root, target
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_delta_channel_history_walks_the_log(fake: FakeMemorySessions, mode: str) -> None:
+    # GIVEN a seed value, writes on two ancestors, and a pending write on the target
+    saver = _saver(fake)
+    _, target = _history_chain(saver)
+
+    # WHEN the history is read by the writer and by a restarted replica
+    results = []
+    for reader in (saver, _saver(fake)):
+        fake.requests.clear()
+        if mode == "async":
+            results.append(
+                await reader.aget_delta_channel_history(config=target, channels=["msgs"])
+            )
+        else:
+            results.append(reader.get_delta_channel_history(config=target, channels=["msgs"]))
+        assert any(r.url.path.endswith("/events/") for r in fake.requests)
+
+    # THEN both see the seed and the ancestors' writes, oldest first, without the target's own
+    for result in results:
+        assert result["msgs"]["seed"] == ["a"]
+        assert [w[2] for w in result["msgs"]["writes"]] == ["b", "c"]
+
+
+def test_find_session_pages_past_non_matching_sessions(fake: FakeMemorySessions) -> None:
+    # GIVEN a service whose session list ignores the key filter, with the match on page two
+    for i in range(msc.PAGE_SIZE + 20):
+        _put(_saver(fake), _cfg(f"other-{i}"))
+    out = _put(_saver(fake), _cfg("t1"), {"v": 1})
+    fake.ignore_dedup_filter = True
+    fake.requests.clear()
+
+    # WHEN a new saver reads the thread
+    tup = _saver(fake).get_tuple(out)
+
+    # THEN it paged through the list and used only the matching session
+    offsets = [
+        r.url.params["offset"]
+        for r in fake.requests
+        if r.method == "GET" and r.url.path.endswith("/sessions/")
+    ]
+    assert offsets == ["0", str(msc.PAGE_SIZE)]
+    assert tup is not None and tup.checkpoint["channel_values"] == {"v": 1}
+
+
+class _Yielding(httpx.AsyncBaseTransport):
+    """Yields to the event loop before every request, so concurrent calls interleave."""
+
+    def __init__(self, fake: FakeMemorySessions) -> None:
+        self.fake = fake
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return self.fake.handle(request)
+
+
+async def test_concurrent_multi_batch_calls_on_one_saver(fake: FakeMemorySessions) -> None:
+    # GIVEN one saver whose units each need several batch calls, with interleaving requests
+    saver = MemorySessionsCheckpointSaver(
+        endpoint=BASE_URL,
+        api_token=TOKEN,
+        memory_space_id=SPACE_ID,
+        async_transport=_Yielding(fake),
+        max_event_chars=1000,
+        max_batch_chars=2000,
+    )
+    out = await saver.aput(_cfg("t1"), empty_checkpoint(), {"step": 0}, {})
+    big = "w" * 3000
+    child = empty_checkpoint()
+    child["channel_values"]["doc"] = big
+    child["channel_versions"]["doc"] = next_channel_version(None)
+
+    # WHEN two put_writes calls and a put run at once on the same saver
+    await asyncio.gather(
+        saver.aput_writes(out, [("a", big), ("__interrupt__", "x")], "task-a"),
+        saver.aput_writes(out, [("a", big + "b"), ("__interrupt__", "y")], "task-b"),
+        saver.aput(out, child, {"step": 1}, dict(child["channel_versions"])),
+    )
+
+    # THEN their batches interleaved in the log, each unit applied once, and a fresh replica agrees
+    units = [e["body"]["unit"] for e in _only_session(fake).events]
+    runs = sum(1 for i in range(1, len(units)) if units[i] != units[i - 1])
+    assert runs > 3
+    fresh = _saver(fake)
+    for reader_tuple in (await saver.aget_tuple(out), fresh.get_tuple(out)):
+        assert reader_tuple is not None
+        assert sorted(reader_tuple.pending_writes or []) == [
+            ("task-a", "__interrupt__", "x"),
+            ("task-a", "a", big),
+            ("task-b", "__interrupt__", "y"),
+            ("task-b", "a", big + "b"),
+        ]
+    latest_here = await saver.aget_tuple(_cfg("t1"))
+    latest_fresh = fresh.get_tuple(_cfg("t1"))
+    assert latest_here is not None and latest_fresh is not None
+    assert latest_here.checkpoint["channel_values"] == latest_fresh.checkpoint["channel_values"]
+    assert latest_here.checkpoint["channel_values"] == {"doc": big}
+    await saver.aclose()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_session_expiring_between_batches_of_one_unit(
+    fake: FakeMemorySessions, mode: str
+) -> None:
+    # GIVEN a unit that needs several batches, and a session that answers 404 to the second
+    saver = _saver(fake, max_event_chars=1000, max_batch_chars=2000)
+    out = _put(saver, _cfg("t1"))
+    seen = {"batches": 0}
+
+    def _expire_on_second(request: httpx.Request) -> httpx.Response | None:
+        if request.url.path.endswith("/events/batch/"):
+            seen["batches"] += 1
+            if seen["batches"] == 2:
+                return httpx.Response(404, json={"detail": "Session not found"})
+        fake.injected.insert(0, _expire_on_second)
+        return None
+
+    fake.injected.append(_expire_on_second)
+    writes = [(f"c{i}", "z" * 400) for i in range(20)]
+
+    # WHEN the call is made
+    with pytest.raises(msc.MemorySessionsThreadStateLostError):
+        if mode == "async":
+            await saver.aput_writes(out, writes, "task")
+        else:
+            saver.put_writes(out, writes, "task")
+    fake.injected.clear()
+
+    # THEN the first batch is in the log, and neither this saver nor a new one applies it
+    assert len(_only_session(fake).events) > 1
+    for reader in (saver, _saver(fake)):
+        tup = reader.get_tuple(out)
+        assert tup is not None and tup.pending_writes == []
