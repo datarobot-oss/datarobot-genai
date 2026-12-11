@@ -63,7 +63,7 @@ from datarobot_genai.langgraph.memory_sessions_checkpointer import MemorySession
 HITL_CHECKPOINTER = MemorySessionsCheckpointSaver()  # was: InMemorySaver()
 ```
 
-It reads `DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN` from the app config, and `AGENT_MEMORY_SPACE_ID` for the memory space that holds the checkpoints. Anyone who can read that memory space can read the agent's state, so use a space dedicated to the agent.
+It reads `DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN` from the app config, and `AGENT_MEMORY_SPACE_ID` for the memory space that holds the checkpoints. Anyone who can read that memory space can read the agent's state, so use a space dedicated to the agent. When a request identifies its caller, `LangGraphAgent` keys the checkpoint thread by caller and `thread_id`, so one caller cannot resume another's thread.
 
 ## What clients see in the event stream
 

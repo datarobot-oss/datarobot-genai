@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## 0.34.4 - 2026-12-11
 - `langgraph`: Add `MemorySessionsCheckpointSaver`, an async LangGraph checkpointer that stores
   checkpoints in DataRobot memory sessions, so interrupted runs survive restarts.
+- `langgraph`: With a checkpointer, `LangGraphAgent` keys each thread by the caller and its
+  `thread_id` when the request identifies the caller.
 
 ## 0.34.3 - 2026-11-26
 - `dragent`: `mcp_client_with_xaa_support` exchanges the newest caller token its MCP session has

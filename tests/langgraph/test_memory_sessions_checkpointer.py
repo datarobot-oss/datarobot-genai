@@ -207,7 +207,7 @@ async def test_unreadable_unit_fails_every_read_and_applies_nothing(
     event = _only_session(fake).events[0]
     original = event["body"]["content"]
     payload = json.loads(original)
-    payload["records"][-1]["cp"] = ["msgpack", "not base64!"]
+    payload["records"][-1][3] = ["msgpack", "not base64!"]
     event["body"]["content"] = json.dumps(payload)
 
     # WHEN a reader reads it twice, THEN both reads raise naming the unit and nothing applies
@@ -215,7 +215,7 @@ async def test_unreadable_unit_fails_every_read_and_applies_nothing(
     for _ in range(2):
         with pytest.raises(CheckpointLogError, match=event["body"]["unit"]):
             await reader.aget_tuple(out)
-    assert dict(reader._threads["t1"].cache.blobs) == {}
+    assert dict(reader.blobs) == {}
 
     # AND once the log is repaired the unit applies
     event["body"]["content"] = original
