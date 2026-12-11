@@ -11,12 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Async LangGraph checkpointer that keeps each thread as an event log in a memory session.
-
-Every ``aput``/``aput_writes`` call appends one unit (a JSON list of records) as ``status``
-events. Readers replay the log in sequence order into a per-thread ``InMemorySaver`` and apply
-a unit only once all of its events are present.
-"""
+"""Async LangGraph checkpointer that keeps each thread as an event log in a memory session."""
 
 from __future__ import annotations
 
@@ -220,12 +215,7 @@ class MemorySessionsCheckpointSaver(BaseCheckpointSaver[str]):
         client: DRMemoryServiceClient | None = None,
         serde: SerializerProtocol | None = None,
     ) -> None:
-        """Create a saver for the configured memory space.
-
-        :param config: memory space and retention; read from the environment when omitted.
-        :param client: memory service client to use instead of one built from the app config.
-        :param serde: optional serializer; defaults to LangGraph's.
-        """
+        """Create a saver for the configured memory space, or the one ``config`` names."""
         super().__init__(serde=serde)
         config = config or MemorySessionsCheckpointConfig()
         if not config.agent_memory_space_id:

@@ -19,11 +19,7 @@ import random
 
 
 def next_channel_version(current: str | int | float | None) -> str:
-    """Return the version after ``current`` as ``<32-digit counter>.<16-digit random suffix>``.
-
-    The counter increases by one, so versions compare in order as strings; the suffix keeps
-    versions written concurrently from colliding.
-    """
+    """Next version: an ordered 32-digit counter plus a random suffix against concurrent writers."""
     if current is None:
         current_v = 0
     elif isinstance(current, (int, float)):
