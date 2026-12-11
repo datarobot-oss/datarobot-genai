@@ -60,7 +60,6 @@ crewai = core + [
 ]
 
 langgraph = core + [
-    "httpx>=0.28.1,<1.0.0",  # MemorySessionsCheckpointSaver calls the memory sessions API
     "langchain-mcp-adapters>=0.1.12,<0.2.0",
     "langgraph>=1.0.0,<2.0.0",
     "litellm>=1.96.2,<2.0.0",

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Behaviour every DataRobot LangGraph checkpointer must share, run sync and async."""
+"""Behaviour every DataRobot LangGraph checkpointer must share, through the async API."""
 
 from __future__ import annotations
 
@@ -37,61 +37,43 @@ from langgraph.types import Command
 from langgraph.types import interrupt
 
 from datarobot_genai.langgraph.dr_fs_checkpointer import DataRobotFileSystemCheckpointSaver
+from datarobot_genai.langgraph.memory_sessions_checkpointer import MemorySessionsCheckpointConfig
 from datarobot_genai.langgraph.memory_sessions_checkpointer import MemorySessionsCheckpointSaver
-from tests.langgraph.fake_memory_sessions import BASE_URL
 from tests.langgraph.fake_memory_sessions import SPACE_ID
-from tests.langgraph.fake_memory_sessions import TOKEN
 from tests.langgraph.fake_memory_sessions import FakeMemorySessions
 
 
 class Ops:
-    """Calls the sync or async saver API behind one awaitable interface."""
+    """The async saver API, plus a way to reopen the same storage like a restarted replica."""
 
-    def __init__(self, factory: Callable[[], BaseCheckpointSaver], mode: str) -> None:
+    def __init__(self, factory: Callable[[], BaseCheckpointSaver]) -> None:
         self.factory = factory
         self.saver = factory()
-        self.is_async = mode == "async"
 
     def reopen(self) -> None:
-        """Switch to a new saver over the same storage, like a restarted replica."""
         self.saver = self.factory()
 
     async def put(
         self, config: RunnableConfig, cp: Checkpoint, meta: dict[str, Any]
     ) -> RunnableConfig:
-        versions = dict(cp["channel_versions"])
-        if self.is_async:
-            return await self.saver.aput(config, cp, meta, versions)  # type: ignore[arg-type]
-        return self.saver.put(config, cp, meta, versions)  # type: ignore[arg-type]
+        return await self.saver.aput(config, cp, meta, dict(cp["channel_versions"]))  # type: ignore[arg-type]
 
     async def put_writes(
         self, config: RunnableConfig, writes: Sequence[tuple[str, Any]], task_id: str
     ) -> None:
-        if self.is_async:
-            await self.saver.aput_writes(config, writes, task_id)
-        else:
-            self.saver.put_writes(config, writes, task_id)
+        await self.saver.aput_writes(config, writes, task_id)
 
     async def get(self, config: RunnableConfig) -> CheckpointTuple | None:
-        if self.is_async:
-            return await self.saver.aget_tuple(config)
-        return self.saver.get_tuple(config)
+        return await self.saver.aget_tuple(config)
 
     async def list(self, config: RunnableConfig, **kwargs: Any) -> list[CheckpointTuple]:
-        if self.is_async:
-            return [t async for t in self.saver.alist(config, **kwargs)]
-        return list(self.saver.list(config, **kwargs))
+        return [t async for t in self.saver.alist(config, **kwargs)]
 
     async def history(self, config: RunnableConfig, channels: list[str]) -> Any:
-        if self.is_async:
-            return await self.saver.aget_delta_channel_history(config=config, channels=channels)
-        return self.saver.get_delta_channel_history(config=config, channels=channels)
+        return await self.saver.aget_delta_channel_history(config=config, channels=channels)
 
     async def delete(self, thread_id: str) -> None:
-        if self.is_async:
-            await self.saver.adelete_thread(thread_id)
-        else:
-            self.saver.delete_thread(thread_id)
+        await self.saver.adelete_thread(thread_id)
 
 
 def _fs_factory() -> Callable[[], BaseCheckpointSaver]:
@@ -102,23 +84,13 @@ def _fs_factory() -> Callable[[], BaseCheckpointSaver]:
 
 def _memory_sessions_factory() -> Callable[[], BaseCheckpointSaver]:
     fake = FakeMemorySessions()
-    return lambda: MemorySessionsCheckpointSaver(
-        endpoint=BASE_URL,
-        api_token=TOKEN,
-        memory_space_id=SPACE_ID,
-        transport=fake.transport(),
-        async_transport=fake.transport(),
-    )
+    config = MemorySessionsCheckpointConfig(agent_memory_space_id=SPACE_ID)
+    return lambda: MemorySessionsCheckpointSaver(config, client=fake.memory_client())
 
 
 @pytest.fixture(params=["fs", "memory_sessions"])
-def factory(request: pytest.FixtureRequest) -> Callable[[], BaseCheckpointSaver]:
-    return _fs_factory() if request.param == "fs" else _memory_sessions_factory()
-
-
-@pytest.fixture(params=["sync", "async"])
-def ops(request: pytest.FixtureRequest, factory: Callable[[], BaseCheckpointSaver]) -> Ops:
-    return Ops(factory, request.param)
+def ops(request: pytest.FixtureRequest) -> Ops:
+    return Ops(_fs_factory() if request.param == "fs" else _memory_sessions_factory())
 
 
 def _cfg(thread_id: str, ns: str = "", checkpoint_id: str | None = None) -> RunnableConfig:
@@ -316,12 +288,8 @@ async def test_graph_interrupt_resumes_from_stored_checkpoint(ops: Ops) -> None:
     config: RunnableConfig = {"configurable": {"thread_id": "t-graph"}}
 
     # WHEN it runs to the interrupt and is resumed by a fresh graph on the same saver
-    if ops.is_async:
-        first = await graph.ainvoke({"log": []}, config)
-        final = await _review_graph(ops.saver).ainvoke(Command(resume="yes"), config)
-    else:
-        first = graph.invoke({"log": []}, config)
-        final = _review_graph(ops.saver).invoke(Command(resume="yes"), config)
+    first = await graph.ainvoke({"log": []}, config)
+    final = await _review_graph(ops.saver).ainvoke(Command(resume="yes"), config)
 
     # THEN the first run stops at the interrupt and the resume finishes from saved state
     assert first["__interrupt__"][0].value == "approve?"
@@ -348,17 +316,11 @@ async def test_new_saver_reads_what_another_wrote(ops: Ops) -> None:
 async def test_graph_resumes_on_a_new_saver(ops: Ops) -> None:
     # GIVEN a graph that paused for review on one saver
     config: RunnableConfig = {"configurable": {"thread_id": "t-graph-reopen"}}
-    if ops.is_async:
-        await _review_graph(ops.saver).ainvoke({"log": []}, config)
-    else:
-        _review_graph(ops.saver).invoke({"log": []}, config)
+    await _review_graph(ops.saver).ainvoke({"log": []}, config)
 
     # WHEN a new saver over the same storage resumes it
     ops.reopen()
-    if ops.is_async:
-        final = await _review_graph(ops.saver).ainvoke(Command(resume="ok"), config)
-    else:
-        final = _review_graph(ops.saver).invoke(Command(resume="ok"), config)
+    final = await _review_graph(ops.saver).ainvoke(Command(resume="ok"), config)
 
     # THEN the run finishes from the stored state
     assert final["log"] == ["planned", "review:ok", "written"]

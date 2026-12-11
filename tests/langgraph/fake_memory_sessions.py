@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import httpx
+from datarobot.application_utils.persistence import DRMemoryServiceClient
 
 BASE_URL = "https://memory.example.test/api/v2"
 SPACE_ID = "space-1"
@@ -80,8 +81,9 @@ class FakeMemorySessions:
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
 
-    def client(self) -> httpx.Client:
-        return httpx.Client(transport=self.transport())
+    def memory_client(self, token: str = TOKEN) -> DRMemoryServiceClient:
+        http = httpx.AsyncClient(transport=self.transport())
+        return DRMemoryServiceClient(endpoint=BASE_URL, api_token=token, http_client=http)
 
     def live(self) -> list[FakeSession]:
         return [s for s in self.sessions.values() if not s.deleted]
@@ -105,6 +107,8 @@ class FakeMemorySessions:
 
     def _route(self, request: httpx.Request, parts: list[str]) -> httpx.Response:  # noqa: PLR0911
         method = request.method
+        if not parts and method == "GET":
+            return httpx.Response(200, json={"memorySpaceId": self.space_id})
         if parts == ["sessions"] and method == "POST":
             return self._create(json.loads(request.content))
         if parts == ["sessions"] and method == "GET":
@@ -115,6 +119,8 @@ class FakeMemorySessions:
         if session is None or session.deleted:
             return _error(404, "Session not found")
         rest = parts[2:]
+        if not rest and method == "GET":
+            return httpx.Response(200, json=self._session_json(session))
         if not rest and method == "DELETE":
             session.deleted = True
             return httpx.Response(204)
