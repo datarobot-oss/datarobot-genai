@@ -36,6 +36,7 @@ flowchart TD
 | Option | Constructor | Resume across requests? | Typical use |
 |--------|-------------|-------------------------|-------------|
 | **None** (default) | omit `checkpointer` | No | Graphs without `interrupt()` / HITL |
+| **Memory sessions** | `checkpointer=MemorySessionsCheckpointSaver()` | Yes, across restarts and replicas | Deployed agents on DataRobot |
 | **Any saver** | `checkpointer=...` | Depends on saver | E2E (`InMemorySaver`), DR FS, Postgres, etc. |
 
 **1. No checkpointer** (default):
@@ -53,6 +54,16 @@ HITL_CHECKPOINTER = InMemorySaver()
 
 agent = MyLangGraphAgent(llm=llm, tools=tools, checkpointer=HITL_CHECKPOINTER)
 ```
+
+**3. DataRobot memory sessions (durable, async only)**: a paused run resumes after a restart or on another replica.
+
+```python
+from datarobot_genai.langgraph.memory_sessions_checkpointer import MemorySessionsCheckpointSaver
+
+HITL_CHECKPOINTER = MemorySessionsCheckpointSaver()  # was: InMemorySaver()
+```
+
+It reads `DATAROBOT_ENDPOINT` and `DATAROBOT_API_TOKEN` from the app config, and `AGENT_MEMORY_SPACE_ID` for the memory space that holds the checkpoints. Anyone who can read that memory space can read the agent's state, so use a space dedicated to the agent. When a request identifies its caller, `LangGraphAgent` keys the checkpoint thread by caller and `thread_id`, so one caller cannot resume another's thread.
 
 ## What clients see in the event stream
 
