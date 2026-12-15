@@ -163,3 +163,7 @@ Adding a new subpackage to the library requires a TECHLEAD sign-off from @tsdaem
 ## Logs and test results uploaded from CI
 
 Flag any workflow step that uploads a log or test result as an artifact when the job's secrets were not removed from that file first. Artifact files are public and GitHub does not mask secrets in them: follow the "Remove the API token from test results" step in `e2e.yml`.
+
+## Request data in span attributes
+
+Flag any code that writes incoming request headers, cookies or query parameters into a span attribute, log or event, or a new telemetry exporter that does not redact NAT's `request_attributes`. Export header values only through the allow-list in `dragent/plugins/datarobot_otelcollector.py` (`_redact_request_attributes`), and add a test that a secret header value is absent from the exported span.

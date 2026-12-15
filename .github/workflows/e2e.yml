@@ -147,8 +147,6 @@ jobs:
       DATAROBOT_API_TOKEN: ${{ secrets.E2E_DATAROBOT_API_TOKEN }}
       DATAROBOT_ENDPOINT: ${{ secrets.E2E_DATAROBOT_ENDPOINT }}
       DATAROBOT_USER_ID: ${{ secrets.E2E_DATAROBOT_USER_ID }}
-      MCP_DEPLOYMENT_ID: ${{ secrets.E2E_MCP_DEPLOYMENT_ID }}
-      SESSION_SECRET_KEY: ${{ secrets.E2E_SESSION_SECRET_KEY }}
       LLM_DEPLOYMENT_ID: ${{ secrets.E2E_LLM_DEPLOYMENT_ID }}
       LLM_NIM_DEPLOYMENT_ID: ${{ secrets.E2E_NIM_DEPLOYMENT_ID }}
       EMOTION_CLASSIFIER_DEPLOYMENT_ID: ${{ secrets.E2E_EMOTION_CLASSIFIER_DEPLOYMENT_ID }}
@@ -212,6 +210,10 @@ jobs:
       - name: Apply case env
         run: |
           echo '${{ toJson(matrix.env) }}' | jq -r 'to_entries[] | "\(.key)=\(.value)"' >> "$GITHUB_ENV"
+
+      # Only the server and the tests in this job read it, so it needs no stored secret.
+      - name: Generate session secret
+        run: echo "SESSION_SECRET_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         working-directory: e2e-tests

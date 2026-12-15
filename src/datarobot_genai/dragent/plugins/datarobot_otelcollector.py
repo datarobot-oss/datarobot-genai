@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncGenerator
+from collections.abc import Mapping
 from typing import Any
 
 from nat.builder.builder import Builder
@@ -66,6 +67,47 @@ from datarobot_genai.core.telemetry.nat_context import push_nat_span_context
 from datarobot_genai.core.telemetry.nat_context import reset_nat_span_context
 
 logger = logging.getLogger(__name__)
+
+_REDACTED = "[REDACTED]"
+
+# Request headers whose values may be exported. Every other header keeps its name only.
+_EXPORTABLE_REQUEST_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "content-length",
+        "content-type",
+        "host",
+        "traceparent",
+        "tracestate",
+        "user-agent",
+        "x-request-id",
+    }
+)
+
+
+def _redact_request_attributes(request_attributes: dict[str, Any]) -> None:
+    """Redact, in place, the parts of NAT's request attributes that can carry credentials.
+
+    NAT copies the whole incoming request (headers, cookies, query parameters) into the
+    ``nat.metadata`` span attribute. Header values are kept only for
+    ``_EXPORTABLE_REQUEST_HEADERS``; cookie and query parameter values are never kept.
+    """
+    headers = request_attributes.get("headers")
+    if isinstance(headers, Mapping):
+        request_attributes["headers"] = {
+            name: value if str(name).lower() in _EXPORTABLE_REQUEST_HEADERS else _REDACTED
+            for name, value in headers.items()
+        }
+    elif headers is not None:
+        request_attributes["headers"] = _REDACTED
+    for key in ("cookies", "query_params"):
+        values = request_attributes.get(key)
+        if isinstance(values, Mapping):
+            request_attributes[key] = dict.fromkeys(values, _REDACTED)
+        elif values is not None:
+            request_attributes[key] = _REDACTED
 
 
 def _unescape_json_unicode(serialized: str) -> str:
@@ -99,7 +141,8 @@ class DataRobotOTLPSpanAdapterExporter(OTLPSpanAdapterExporter):
 
     It also keeps non-ASCII text in span payload attributes (``input.value``,
     ``output.value``, ``input.value_obj``, ``output.value_obj``, metadata)
-    readable instead of ``\uXXXX``-escaped.
+    readable instead of ``\uXXXX``-escaped, and redacts request attributes
+    (see ``_redact_request_attributes``).
     """
 
     def _to_json_string(self, data: Any) -> str:
@@ -125,6 +168,11 @@ class DataRobotOTLPSpanAdapterExporter(OTLPSpanAdapterExporter):
 
     def _process_start_event(self, event: IntermediateStep) -> None:
         super()._process_start_event(event)
+        provided_metadata = (self._metadata_stack.get(event.UUID) or {}).get("provided_metadata")
+        if isinstance(provided_metadata, dict) and isinstance(
+            provided_metadata.get("request_attributes"), dict
+        ):
+            _redact_request_attributes(provided_metadata["request_attributes"])
         run_id = self._workflow_run_id()
         span = self._span_stack.get(event.UUID)
         if run_id and self._span_has_bridge_context(span):
