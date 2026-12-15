@@ -155,6 +155,13 @@ jobs:
       OOTB_CUSTOM_METRIC_ENDPOINT: ${{ secrets.E2E_OOTB_CUSTOM_METRIC_ENDPOINT }}
       AZURE_API_KEY: ${{ secrets.E2E_AZURE_API_KEY }}
       AZURE_API_BASE: ${{ secrets.E2E_AZURE_API_BASE }}
+      # Read by e2e-tests/conftest.py, which removes these values from test reports.
+      REDACT_SECRETS: |
+        ${{ secrets.E2E_DATAROBOT_API_TOKEN }}
+        ${{ secrets.E2E_DATAROBOT_ENDPOINT }}
+        ${{ secrets.E2E_SESSION_SECRET_KEY }}
+        ${{ secrets.E2E_AZURE_API_KEY }}
+        ${{ secrets.E2E_AZURE_API_BASE }}
       AZURE_API_VERSION: "2025-03-01-preview"
       # OTel defaults for the in-process mock collector the e2e tests bind (see
       # dragent_tests/conftest.py::otel_collector and helpers.py OTEL_* constants).
@@ -257,11 +264,16 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-redacted-logs
         with:
           name: e2e-results-${{ matrix.name }}-py${{ matrix.python_version }}
           path: e2e-tests/test_results/
-          if-no-files-found: ignore
+          secrets: |
+            ${{ secrets.E2E_DATAROBOT_API_TOKEN }}
+            ${{ secrets.E2E_DATAROBOT_ENDPOINT }}
+            ${{ secrets.E2E_SESSION_SECRET_KEY }}
+            ${{ secrets.E2E_AZURE_API_KEY }}
+            ${{ secrets.E2E_AZURE_API_BASE }}
 
       - name: Delete DataRobot MemorySpace
         if: always() && env.E2E_PROVISION_MEMORY_SPACE == 'true'

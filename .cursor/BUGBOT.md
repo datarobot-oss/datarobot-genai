@@ -159,3 +159,7 @@ Each breacking change requires:
 ## Adding new subpackage
 
 Adding a new subpackage to the library requires a TECHLEAD sign-off from @tsdaemon.
+
+## Logs and test results uploaded from CI
+
+Flag any workflow step in a job that holds secrets and uploads logs or test results with `actions/upload-artifact` directly. Artifact files are public and GitHub does not mask secrets in them: use `.github/actions/upload-redacted-logs` instead.

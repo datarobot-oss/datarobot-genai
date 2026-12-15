@@ -66,6 +66,10 @@ jobs:
     env:
       DATAROBOT_API_TOKEN: ${{ secrets.E2E_DATAROBOT_API_TOKEN }}
       DATAROBOT_ENDPOINT: ${{ secrets.E2E_DATAROBOT_ENDPOINT }}
+      # Read by e2e-tests/conftest.py, which removes these values from test reports.
+      REDACT_SECRETS: |
+        ${{ secrets.E2E_DATAROBOT_API_TOKEN }}
+        ${{ secrets.E2E_DATAROBOT_ENDPOINT }}
       EXAMPLE: ${{ matrix.example }}
     steps:
       - name: Checkout
@@ -103,8 +107,10 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-redacted-logs
         with:
           name: e2e-results-${{ matrix.example }}-py${{ matrix.python-version }}
           path: e2e-tests/test_results/
-          if-no-files-found: ignore
+          secrets: |
+            ${{ secrets.E2E_DATAROBOT_API_TOKEN }}
+            ${{ secrets.E2E_DATAROBOT_ENDPOINT }}
