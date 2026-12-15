@@ -159,3 +159,7 @@ Each breacking change requires:
 ## Adding new subpackage
 
 Adding a new subpackage to the library requires a TECHLEAD sign-off from @tsdaemon.
+
+## Logs and test results uploaded from CI
+
+Flag any workflow step that uploads a log or test result as an artifact when the job's secrets were not removed from that file first. Artifact files are public and GitHub does not mask secrets in them: follow the "Remove the API token from test results" step in `e2e.yml`.
