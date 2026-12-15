@@ -162,4 +162,4 @@ Adding a new subpackage to the library requires a TECHLEAD sign-off from @tsdaem
 
 ## Logs and test results uploaded from CI
 
-Flag any workflow step in a job that holds secrets and uploads logs or test results with `actions/upload-artifact` directly. Artifact files are public and GitHub does not mask secrets in them: use `.github/actions/upload-redacted-logs` instead.
+Flag any workflow step that uploads a log or test result as an artifact when the job's secrets were not removed from that file first. Artifact files are public and GitHub does not mask secrets in them: follow the "Remove the API token from test results" step in `e2e.yml`.
