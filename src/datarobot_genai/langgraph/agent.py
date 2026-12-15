@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import abc
 import contextlib
+import hashlib
 import json
 import logging
 import uuid
@@ -57,6 +58,7 @@ from datarobot_genai.core.agents.base import extract_user_prompt_content
 from datarobot_genai.core.agents.base import frame_agent_errors
 from datarobot_genai.core.agents.reasoning import flatten_to_text
 from datarobot_genai.core.telemetry.agent_identity import agent_name_baggage
+from datarobot_genai.core.utils.auth import caller_scope
 from datarobot_genai.langgraph.history import ag_ui_history_to_langchain
 from datarobot_genai.langgraph.reasoning import iter_message_blocks
 
@@ -178,14 +180,23 @@ class LangGraphAgent(BaseAgent[BaseTool], abc.ABC):
             "callbacks": [LangchainProfilerHandler()],
         }
 
+    def graph_thread_id(self, thread_id: str) -> str:
+        """LangGraph thread id for a public thread id, scoped to the caller when one is known."""
+        scope = caller_scope(self.forwarded_headers) if self.checkpointer is not None else None
+        if scope is None:
+            return thread_id
+        # Callers cannot reach each other's checkpoints by sending the same public thread id.
+        return hashlib.sha256(f"{scope}\x1f{thread_id}".encode()).hexdigest()
+
     def build_langgraph_runnable_config(self, run_agent_input: RunAgentInput) -> dict[str, Any]:
         """Merge `langgraph_config` with per-run `thread_id` for checkpointing."""
         cfg: dict[str, Any] = dict(self.langgraph_config)
         existing = cfg.get("configurable")
+        thread_id = self.graph_thread_id(run_agent_input.thread_id)
         if isinstance(existing, dict):
-            configurable = {**existing, "thread_id": run_agent_input.thread_id}
+            configurable = {**existing, "thread_id": thread_id}
         else:
-            configurable = {"thread_id": run_agent_input.thread_id}
+            configurable = {"thread_id": thread_id}
         cfg["configurable"] = configurable
         return cfg
 
@@ -333,7 +344,8 @@ class LangGraphAgent(BaseAgent[BaseTool], abc.ABC):
             # gen_ai.agent.name into Baggage for the whole run, so an MCP tool call
             # made from inside it (auto-instrumented HTTP client picks up whatever's
             # in the active context) can tag its own span with which agent called it.
-            with agent_name_baggage(self.name):
+            run_scope = getattr(self.checkpointer, "run_scope", contextlib.nullcontext)
+            with agent_name_baggage(self.name), run_scope():
                 result = await self._invoke(run_agent_input)
 
                 # Yield all items from the result generator

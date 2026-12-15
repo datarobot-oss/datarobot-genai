@@ -401,3 +401,17 @@ def prepare_identity_header(forwarded_headers: dict[str, str]) -> dict[str, str]
             return {identity_header_name: _value}
 
     return {}
+
+
+def caller_scope(forwarded_headers: dict[str, str]) -> str | None:
+    """Return the authenticated caller's user id from forwarded headers, or None if absent."""
+    headers = {name.lower(): value for name, value in forwarded_headers.items()}
+    if AuthContextHeaderHandler.HEADER_NAME.lower() in headers:
+        auth_ctx = AuthContextHeaderHandler().get_context(headers)
+        if auth_ctx is None:
+            raise PermissionError("The X-DataRobot-Authorization-Context header is invalid.")
+        return f"user:{auth_ctx.user.id}"
+    # Set by the DataRobot API gateway for the API key's owner.
+    if user_id := headers.get("x-datarobot-user-id"):
+        return f"user:{user_id}"
+    return None

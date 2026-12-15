@@ -28,7 +28,6 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
-import random
 import struct
 import threading
 from base64 import urlsafe_b64decode
@@ -51,6 +50,8 @@ from langgraph.checkpoint.base import CheckpointTuple
 from langgraph.checkpoint.base import SerializerProtocol
 from langgraph.checkpoint.base import get_checkpoint_id
 from langgraph.checkpoint.base import get_checkpoint_metadata
+
+from datarobot_genai.langgraph.checkpoint_versions import next_channel_version
 
 _default_process_checkpointers: dict[str, Any] = {}
 _cleanup_registered_roots: set[str] = set()
@@ -755,17 +756,7 @@ class DataRobotFileSystemCheckpointSaver(BaseCheckpointSaver[str]):
         current: str | int | float | None,
         channel: ChannelProtocol[Any, Any, Any] | None,
     ) -> str:
-        if current is None:
-            current_v = 0
-        elif isinstance(current, (int, float)):
-            current_v = int(current)
-        else:
-            current_v = int(str(current).split(".")[0])
-        next_v = current_v + 1
-        # Fixed-width decimal suffix (not ``random.random()`` + float format, which inserts an
-        # extra dot and breaks zero-padding for some values).
-        suffix = random.randrange(10**16)
-        return f"{next_v:032}.{suffix:016d}"
+        return next_channel_version(current)
 
 
 def _normalize_checkpoint_base(checkpoint_base: str | None) -> str | None:
