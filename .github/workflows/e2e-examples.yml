@@ -101,10 +101,23 @@ jobs:
         run: |
           uv run pytest --nbmake "examples/${EXAMPLE}.ipynb" -vv -s --junitxml=test_results/results.xml
 
-      - name: Upload test results
+      - name: Remove the API token from test results
+        id: redact
         if: always()
+        working-directory: e2e-tests
+        env:
+          DATAROBOT_API_TOKEN: ${{ secrets.E2E_DATAROBOT_API_TOKEN }}
+        # The results are uploaded as an artifact, and GitHub masks secrets in
+        # the step log only, not in artifact files.
+        run: |
+          [ -d test_results ] || exit 0
+          find test_results -type f -exec sed -i "s|${DATAROBOT_API_TOKEN}|[REDACTED]|g" {} +
+
+      - name: Upload test results
+        if: always() && steps.redact.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: e2e-results-${{ matrix.example }}-py${{ matrix.python-version }}
           path: e2e-tests/test_results/
           if-no-files-found: ignore
+          retention-days: 7
