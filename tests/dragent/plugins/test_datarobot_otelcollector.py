@@ -21,7 +21,16 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from nat.builder.context import ContextState
+from nat.data_models.api_server import Request as NATRequest
+from nat.data_models.intermediate_step import IntermediateStep
+from nat.data_models.intermediate_step import IntermediateStepPayload
+from nat.data_models.intermediate_step import IntermediateStepType
+from nat.data_models.invocation_node import InvocationNode
+from nat.runtime.user_metadata import RequestAttributes
 from pydantic import BaseModel
+from starlette.datastructures import Headers
+from starlette.datastructures import QueryParams
 
 from datarobot_genai.core.telemetry.datarobot_otel import resolve_datarobot_headers_from_env
 from datarobot_genai.dragent.plugins.datarobot_otelcollector import (
@@ -411,3 +420,72 @@ class TestNonAsciiSpanAttributes:
 
     def test_serialize_payload_plain_string_untouched(self, exporter):
         assert exporter._serialize_payload("東京") == ("東京", False)
+
+
+class TestRequestAttributesRedaction:
+    """Secrets from the incoming request must not reach exported span attributes."""
+
+    def test_sensitive_request_values_absent_from_exported_span(self):
+        secret = "s3cr3t-value-do-not-export"
+        context_state = ContextState.get()
+        attrs = RequestAttributes()
+        attrs._request = NATRequest(
+            method="POST",
+            url_path="/generate/stream",
+            headers=Headers(
+                {
+                    "Authorization": f"Bearer {secret}",
+                    "X-DataRobot-Authorization-Context": secret,
+                    "X-DataRobot-Api-Key": secret,
+                    "X-Custom-Token": secret,
+                    "Cookie": f"session={secret}",
+                    "Content-Type": "application/json",
+                }
+            ),
+            query_params=QueryParams({"token": secret}),
+            cookies={"session": secret},
+        )
+        token = context_state._metadata.set(attrs)
+        exporter = DataRobotOTLPSpanAdapterExporter(endpoint=ENDPOINT, context_state=context_state)
+        exported: list = []
+
+        def capture(coro):
+            exported.append(coro.cr_frame.f_locals["item"])
+            coro.close()
+
+        try:
+            with patch.object(exporter, "_create_export_task", capture):
+                for event_type in (
+                    IntermediateStepType.WORKFLOW_START,
+                    IntermediateStepType.WORKFLOW_END,
+                ):
+                    exporter.export(
+                        IntermediateStep(
+                            parent_id="root",
+                            function_ancestry=InvocationNode(
+                                function_id="fn", function_name="workflow"
+                            ),
+                            payload=IntermediateStepPayload(
+                                event_type=event_type, UUID="step-1", name="workflow"
+                            ),
+                        )
+                    )
+        finally:
+            context_state._metadata.reset(token)
+
+        (span,) = exported
+        metadata = json.loads(span.attributes["nat.metadata"])
+        request_attributes = metadata["provided_metadata"]["request_attributes"]
+        assert request_attributes["url_path"] == "/generate/stream"
+        assert request_attributes["headers"]["content-type"] == "application/json"
+        assert set(request_attributes["headers"]) == {
+            "authorization",
+            "x-datarobot-authorization-context",
+            "x-datarobot-api-key",
+            "x-custom-token",
+            "cookie",
+            "content-type",
+        }
+        assert request_attributes["cookies"] == {"session": "[REDACTED]"}
+        assert request_attributes["query_params"] == {"token": "[REDACTED]"}
+        assert secret not in json.dumps(span.attributes)

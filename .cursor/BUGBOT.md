@@ -159,3 +159,7 @@ Each breacking change requires:
 ## Adding new subpackage
 
 Adding a new subpackage to the library requires a TECHLEAD sign-off from @tsdaemon.
+
+## Request data in span attributes
+
+Flag any code that writes incoming request headers, cookies or query parameters into a span attribute, log or event, or a new telemetry exporter that does not redact NAT's `request_attributes`. Export header values only through the allow-list in `dragent/plugins/datarobot_otelcollector.py` (`_redact_request_attributes`), and add a test that a secret header value is absent from the exported span.

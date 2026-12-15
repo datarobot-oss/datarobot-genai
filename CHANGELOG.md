@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.34.4 - 2026-12-15
+- `dragent`: the `datarobot_otelcollector` exporter no longer exports request credentials in the
+  `nat.metadata` span attribute. NAT records the whole incoming request there. Now header values
+  are exported only for a short allow-list (`content-type`, `user-agent`, `traceparent` and
+  similar); every other header keeps its name with the value `[REDACTED]`, and so do all cookies
+  and query parameters.
+
 ## 0.34.3 - 2026-11-26
 - `dragent`: `mcp_client_with_xaa_support` exchanges the newest caller token its MCP session has
   seen. Each call hands the session its request's token, and the session keeps it unless it
