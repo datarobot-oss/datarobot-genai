@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "datarobot-genai"
-version = "0.34.4"
+version = "0.34.5"
 description = "Generic helpers for GenAI"
 readme = "README.md"
 requires-python = ">=3.11.5, <3.14"
@@ -85,7 +85,7 @@ constraint-dependencies = [
     "certifi>=2026.10.19",
     "crewai-tools>=1.15.21",
     "dnspython>=2.9.2",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "fsspec>=2026.6.0",
     "h2>=4.4.1",
     "hpack>=4.2.0",
@@ -140,6 +140,7 @@ override-dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.45.1,<2.0.0",
     "opentelemetry-instrumentation>=0.66b1,<0.67",
     "opentelemetry-sdk>=1.45.1,<2.0.0",
+    "pandas>=3,<4",
     "pillow>=13.0.0,<14",
     "python-dotenv>=1.2.2,<2.0.0",
 ]
