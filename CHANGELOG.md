@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.34.6 - 2026-12-26
+- Add a minimum version for `docutils`: `>=0.23.1`.
+- Add a minimum version for `httpcore2`: `>=2.10.0`.
+- Add a minimum version for `httpx2`: `>=2.12.0`.
+- Raise the minimum `langgraph-sdk` version from `>=0.4.6` to `>=0.4.16`.
+- Raise the minimum `langsmith` version from `>=0.8.18` to `>=0.16.11`.
+- Raise the minimum `litellm` version from `>=1.96.2,<2.0.0` to `>=1.101.0,<2.0.0`.
+- Raise the minimum `opentelemetry-api` version from `>=1.45.1,<2.0.0` to `>=1.45.2,<2.0.0`.
+- Raise the declared requirement `langgraph>=1.0.0,<2.0.0` to `langgraph>=1.2.14,<2.0.0` to match a
+  CVE fix this repo already enforces.
+- Raise the declared requirement `litellm>=1.96.2,<2.0.0` to `litellm>=1.101.0,<2.0.0` to match a
+  CVE fix this repo already enforces.
+- Raise the declared requirement `opentelemetry-api>=1.45.1,<2.0.0` to
+  `opentelemetry-api>=1.45.2,<2.0.0` to match a CVE fix this repo already enforces.
+- Raise the declared requirement `pypdf>=6.21.2` to `pypdf>=6.21.4` to match a CVE fix this repo
+  already enforces.
+- Raise the declared requirement `pypdf>=6.21.2,<7.0.0` to `pypdf>=6.21.4,<7.0.0` to match a CVE fix
+  this repo already enforces.
+- Raise the `litellm` override from `>=1.96.2,<2.0.0` to `>=1.101.0,<2.0.0` to meet a CVE fix.
+- Raise the `opentelemetry-api` override from `>=1.45.1,<2.0.0` to `>=1.45.2,<2.0.0` to meet a CVE
+  fix.
+
 ## 0.34.5 - 2026-12-18
 - Require `datarobot-moderations` 11.5.8 or later, the first release that works on pandas 3.
 - This repository now locks and tests on pandas 3.1.2. `nvidia-nat-core` still pins `pandas~=2.2`,
