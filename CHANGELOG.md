@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.34.6 - 2026-12-30
+- Require `datarobot` 3.22.0 or later (was 3.19.0).
+
 ## 0.34.5 - 2026-12-18
 - Require `datarobot-moderations` 11.5.8 or later, the first release that works on pandas 3.
 - This repository now locks and tests on pandas 3.1.2. `nvidia-nat-core` still pins `pandas~=2.2`,

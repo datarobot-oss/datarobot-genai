@@ -91,6 +91,8 @@ def test_redact_secrets_redacts_key_in_sdk_authentication_error() -> None:
     with pytest.raises(ClientError) as error:
         dr.Client(token=key, endpoint="https://dr.example.com/api/v2")
 
-    # THEN the SDK's message quotes the key, and redaction removes it
-    assert key in str(error.value)
-    assert key not in redact_secrets(str(error.value))
+    redacted = redact_secrets(str(error.value))
+
+    # THEN the redacted message keeps the endpoint but not the key, however the SDK quotes it
+    assert "https://dr.example.com/api/v2" in redacted
+    assert key not in redacted

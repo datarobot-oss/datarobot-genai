@@ -26,7 +26,7 @@ core = [
     "requests>=2.33.0,<3.0.0",
     # datarobot.core.config's LLMConfig / LLMType / resolve_llm_config, which
     # datarobot_genai.core.config consumes instead of redefining, ship in stable 3.19.0.
-    "datarobot[core]>=3.19.0,<4.0.0",
+    "datarobot[core]>=3.22.0,<4.0.0",
     "datarobot-predict>=1.13.2,<2.0.0",
     "openai>=2.30.0,<3.0.0",
     "pyjwt[crypto]>=2.15.0,<3.0.0",  # crypto: workload-token assertions; CVE-2026-102275 and CVE-2026-101918 fixed in 2.15.0
@@ -80,7 +80,7 @@ llamaindex = core + [
 ]
 
 dragent = core + [
-    "datarobot[application-utils]>=3.19.0,<4.0.0",
+    "datarobot[application-utils]>=3.22.0,<4.0.0",
     "nvidia-nat==1.9.0",
     "a2a-sdk[http-server]>=1.3.0,<2.0.0",
     "nvidia-nat-opentelemetry==1.9.0",
@@ -97,7 +97,7 @@ dragent = core + [
 
 # auth is standalone set of dependencies for auth utilities only
 auth = [
-  "datarobot[auth]>=3.19.0,<4.0.0",
+  "datarobot[auth]>=3.22.0,<4.0.0",
   "aiohttp>=3.14.4,<4.0.0",  # CVE-2025-69229 & CVE-2025-69230 fixed in 3.13.3
   "pydantic>=2.6.1,<3.0.0",
   "httpx>=0.28.1,<1.0.0",
@@ -108,7 +108,7 @@ auth = [
 
 # drmcputils is a leaf subpackage: no imports from other datarobot_genai subpackages.
 drmcputils = auth + [
-    "datarobot[fs]>=3.19.0,<4.0.0",
+    "datarobot[fs]>=3.22.0,<4.0.0",
 ]
 
 # drtools: no subpackages dependencies other than auth and drmcputils.
